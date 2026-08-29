@@ -567,5 +567,62 @@ class TestToolCallCanonicalization:
         assert list(args["zebra"].keys()) == ["a", "b"]
 
 
+# ── Pathological-input bounds ──────────────────────────────────────
+
+
+class TestSpanScannerBounds:
+    """The span scanner must stay bounded on brace-heavy non-JSON text.
+
+    Before the failed-scan budget, a 1MB log with ~60k stray '{' took
+    >60s (O(candidates * MAX_JSON_SCAN)) and — combined with the str→bytes
+    re-encode per candidate in the Numba path — could pin a CPU core and
+    wedge the worker.
+    """
+
+    def test_brace_heavy_text_is_bounded(self):
+        import time
+
+        text = ("lorem ipsum dolor sit amet " + "{" * 5) * 100_000
+        text = text[:1_000_000]
+        assert text.count("{") > 100_000
+
+        start = time.monotonic()
+        spans = _find_json_spans(text)
+        elapsed = time.monotonic() - start
+
+        assert spans == []
+        assert elapsed < 5.0, f"span scan took {elapsed:.1f}s — unbounded?"
+
+    def test_brace_heavy_text_canonicalize_is_bounded(self, canonicalizer):
+        import time
+
+        text = ("lorem ipsum dolor sit amet " + "{" * 5) * 100_000
+        text = text[:1_000_000]
+
+        start = time.monotonic()
+        result = canonicalizer.canonicalize(
+            [{"role": "user", "content": text}], backend="llama_cpp"
+        )
+        elapsed = time.monotonic() - start
+
+        assert result.canonicalized_count == 0
+        assert elapsed < 5.0, f"canonicalize took {elapsed:.1f}s — unbounded?"
+
+    def test_non_ascii_before_json_spans(self, canonicalizer):
+        """Non-ASCII content before a span must not shift byte offsets."""
+        content = (
+            'h\u00e9llo w\u00f6rld {"b": 2, "a": 1, "zz": [1,2,3,4,5,6,7,8,9]} '
+            'more \u00e9mojis \U0001f389 ["x1","x2","x3","x4","x5","x6"]'
+        )
+        result = canonicalizer.canonicalize(
+            [{"role": "user", "content": content}], backend="llama_cpp"
+        )
+        out = result.messages[0]["content"]
+        # Keys sorted, whitespace compacted — and the non-ASCII prefix
+        # preserved byte-for-byte.
+        assert out.startswith('h\u00e9llo w\u00f6rld {"a":1,'), out
+        assert '\U0001f389 ["x1","x2","x3","x4","x5","x6"]' in out
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

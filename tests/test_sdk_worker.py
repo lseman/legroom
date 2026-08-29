@@ -1,8 +1,14 @@
 import io
 import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
+import legroom.integration.sdk_worker as sdk_worker
 from legroom.integration.sdk_worker import serve
 
 
@@ -38,6 +44,92 @@ def test_worker_compresses_and_correlates_requests():
     assert response["ok"] is True
     assert response["stats"]["metadata"]["messages"] == [{"role": "user", "content": "hello"}]
     assert response["stats"]["tokens_saved"] == 0
+
+
+def test_worker_times_out_slow_request_and_keeps_serving(monkeypatch):
+    """A request that exceeds the wall-clock budget gets an error response
+    and the worker must keep serving — previously one pathological input
+    (e.g. a document that hit an infinite loop in the compression
+    pipeline) pinned the CPU forever and wedged every queued request,
+    leaving clients hanging in WORKING/STREAMING."""
+    calls = []
+
+    def slow_handler(request):
+        calls.append(request.get("id"))
+        time.sleep(5)  # interrupted by the alarm, returns early
+        return {"id": request.get("id"), "ok": True}
+
+    monkeypatch.setitem(sdk_worker._METHOD_HANDLERS, "slow_op", slow_handler)
+    source = io.StringIO(
+        json.dumps({"id": "slow-1", "method": "slow_op"}) + "\n"
+        + json.dumps({"id": "stats-1", "method": "worker_stats"}) + "\n"
+    )
+    output = io.StringIO()
+    start = time.monotonic()
+    serve(source, output, request_timeout=0.5)
+    elapsed = time.monotonic() - start
+
+    responses = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert len(responses) == 2
+    assert responses[0]["id"] == "slow-1"
+    assert responses[0]["ok"] is False
+    assert "timed out" in str(responses[0]["error"])
+    # The worker survived and answered the next request.
+    assert responses[1]["id"] == "stats-1"
+    assert responses[1]["ok"] is True
+    # Total time bounded by the budget, not by the sleep.
+    assert elapsed < 3
+
+
+def test_worker_subprocess_watchdog_bounded_request_keeps_serving():
+    """End-to-end watchdog check through a real worker subprocess.
+
+    Spawns the worker exactly the way the pi extension does
+    (``python -m legroom.integration.sdk_worker`` on the main thread,
+    where the SIGALRM watchdog is active) and feeds it a request whose
+    compression exceeds the ``LEGROOM_WORKER_TIMEOUT`` budget. The
+    worker must answer with an error — not hang — and must still serve
+    the next request.
+    """
+    # ~30MB of prose: on any reasonably fast machine the 2s budget fires
+    # first, on a fast one it may complete — either way the worker must
+    # answer (never hang) and keep serving.
+    doc = ("The quick brown fox jumps over the lazy dog. " * 100) * 7000
+    stdin = (
+        json.dumps(
+            {
+                "id": "slow",
+                "method": "compress",
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": doc}],
+                "config": {},
+            }
+        )
+        + "\n"
+        + json.dumps({"id": "alive", "method": "worker_stats"})
+        + "\n"
+    )
+    repo_root = Path(sdk_worker.__file__).resolve().parents[2]
+    proc = subprocess.run(
+        [sys.executable, "-m", "legroom.integration.sdk_worker"],
+        input=stdin.encode("utf-8"),
+        capture_output=True,
+        timeout=90,
+        cwd=repo_root,
+        env={**os.environ, "LEGROOM_WORKER_TIMEOUT": "2"},
+    )
+    responses = [json.loads(line) for line in proc.stdout.decode().splitlines()]
+    assert len(responses) == 2
+    assert responses[0]["id"] == "slow"
+    if responses[0]["ok"]:
+        # Completed within budget — still must have real work.
+        assert responses[0]["stats"]["tokens_before"] > 0
+    else:
+        # The watchdog fired — the regression we are guarding against.
+        assert "timed out" in str(responses[0]["error"])
+    # The worker survived and answered the next request.
+    assert responses[1]["id"] == "alive"
+    assert responses[1]["ok"] is True
 
 
 def test_worker_reports_bad_requests_and_keeps_serving():

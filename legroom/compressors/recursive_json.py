@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 
-from .balanced_end import find_balanced_end
+from .balanced_end import find_balanced_end_bytes
 
 
 def route_embedded_json(
@@ -25,61 +25,93 @@ def route_embedded_json(
     if _has_ccr_markers(text):
         return None
 
-    result = []
+    barr = bytearray(text.encode("utf-8"))
+    spans = _find_json_spans(barr)
+    if not spans:
+        return None
+
+    # Splice in the UTF-8 encoding (spans are byte offsets) so non-ASCII
+    # content before a span cannot shift offsets.
+    chunks: list[bytes] = []
     last_end = 0
     compressed_any = False
 
-    for match in _find_json_spans(text):
-        start, end = match
-        json_span = text[start:end]
+    for start, end in spans:
+        json_span = barr[start:end].decode("utf-8")
 
         # Try to dispatch through compressor
         dispatch_result = dispatch(json_span)
 
         if dispatch_result and dispatch_result != json_span:
-            result.append(text[last_end:start])
-            result.append(dispatch_result)
+            chunks.append(bytes(barr[last_end:start]))
+            chunks.append(dispatch_result.encode("utf-8"))
             last_end = end
             compressed_any = True
 
     if not compressed_any:
         return None
 
-    result.append(text[last_end:])
-    return "".join(result)
+    chunks.append(bytes(barr[last_end:]))
+    return b"".join(chunks).decode("utf-8")
 
 
-def _find_json_spans(text: str) -> list[tuple[int, int]]:
-    """Find balanced JSON spans in text with fast pre-filters.
+# ASCII bytes that, when they precede '{' or '[', mark code/templating
+# positions rather than JSON (letters and '$'). UTF-8 continuation bytes
+# are >= 0x80 so they never match — at worst one bounded extra scan.
+_CODE_PRECEDING = (
+    frozenset(range(ord("A"), ord("Z") + 1))
+    | frozenset(range(ord("a"), ord("z") + 1))
+    | {ord("$")}
+)
 
-    Two pre-filters skip expensive balanced-end scan + json.loads:
-      1. Previous char is a letter or '$' — likely code/templating, not JSON.
-      2. Balanced-end scan capped at 8 KB — real JSON is rarely larger.
+_MAX_JSON_SCAN = 8192
+
+# Budget for failed scan work, in bytes. Brace-heavy non-JSON text (code
+# blocks, log noise, template fragments) can contain thousands of
+# unbalanced positions; without a cap the scanner runs in O(candidates *
+# _MAX_JSON_SCAN). See json_canonicalizer._MAX_FAILED_SCAN_BYTES for the
+# full rationale. Legitimate documents are unaffected: a valid JSON span
+# is consumed whole, so it never contributes to failed work.
+_MAX_FAILED_SCAN_BYTES = 128 * _MAX_JSON_SCAN
+
+
+def _find_json_spans(barr: bytearray) -> list[tuple[int, int]]:
+    """Find balanced JSON spans in an already-encoded UTF-8 buffer.
+
+    Returns **byte offsets**. Two pre-filters skip the expensive
+    balanced-end scan + json.loads:
+      1. Previous byte is an ASCII letter or '$' — likely
+         code/templating, not JSON (e.g. "def foo{bar}", "${x}").
+      2. Balanced-end scan capped at 8 KB (real JSON is rarely larger),
+         with a total budget for failed scans (see
+         ``_MAX_FAILED_SCAN_BYTES``).
     """
-    spans = []
+    spans: list[tuple[int, int]] = []
     i = 0
-    n = len(text)
-    MAX_JSON_SCAN = 8192
+    n = len(barr)
+    failed_scan_bytes = 0
 
     while i < n:
-        c = text[i]
-        if c in "{}[":
-            # Code/templating pre-filter: skip positions preceded by letters
-            # or '$' (e.g. "def foo{bar}", "${x}")
-            if i > 0 and (text[i - 1].isalpha() or text[i - 1] == "$"):
+        c = barr[i]
+        if c == 123 or c == 91:  # '{' or '['
+            if i > 0 and barr[i - 1] in _CODE_PRECEDING:
                 i += 1
                 continue
 
-            end = find_balanced_end(text, i, max_scan=MAX_JSON_SCAN)
+            end = find_balanced_end_bytes(barr, i, _MAX_JSON_SCAN)
             if end is not None:
-                span = text[i:end]
                 try:
-                    json.loads(span)
+                    json.loads(bytes(barr[i:end]))
+                except (json.JSONDecodeError, ValueError):
+                    failed_scan_bytes += end - i
+                else:
                     spans.append((i, end))
                     i = end
                     continue
-                except (json.JSONDecodeError, ValueError):
-                    pass
+            else:
+                failed_scan_bytes += min(_MAX_JSON_SCAN, n - i)
+            if failed_scan_bytes > _MAX_FAILED_SCAN_BYTES:
+                break
         i += 1
 
     return spans

@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from .._version import __version__
+from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from ..ccr.tool_injection import create_ccr_tool_definition
 from ..integration.calibration import CalibrationConfig, CalibrationController
@@ -32,7 +33,7 @@ from ..integration.provider_cache import (
     parse_cache_usage,
 )
 from ..runtime.compress import compress
-from ..runtime.config import CompressConfig
+from ..runtime.config import CompressConfig, CompressResult
 from ..runtime.stable_prefix import StablePrefixCache
 from .body_forwarding import select_outbound_body
 from .compression_cache import CachedCompression, CompressionResultCache
@@ -90,7 +91,8 @@ class LegroomProxy:
         compress_context: bool = True,
         max_history: int = 1000,
         cors_origins: list[str] | None = None,
-        max_compression_concurrency: int = 4,
+        max_compression_concurrency: int = 8,
+        compression_timeout: float = 60.0,
         mode: str = "token",
         compression_cache_size: int = 256,
         compression_cache_ttl: float = 300.0,
@@ -147,6 +149,7 @@ class LegroomProxy:
         if max_compression_concurrency < 1:
             raise ValueError("max_compression_concurrency must be at least 1")
         self._compression_slots = asyncio.Semaphore(max_compression_concurrency)
+        self._compression_timeout = compression_timeout
 
         # Create FastAPI app with lifespan
         self.app = FastAPI(
@@ -369,14 +372,32 @@ class LegroomProxy:
                         stable_prefix_cache_enabled=self.backend == "llama_cpp",
                     )
                     async with self._compression_slots:
-                        result = await asyncio.to_thread(
-                            compress,
-                            view.messages,
-                            model=view.model,
-                            config=config,
-                            compression_store=self._compression_store,
-                            shared_prefix_cache=self._stable_prefix_cache,
-                        )
+                        try:
+                            result = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    compress,
+                                    view.messages,
+                                    model=view.model,
+                                    config=config,
+                                    compression_store=self._compression_store,
+                                    shared_prefix_cache=self._stable_prefix_cache,
+                                ),
+                                timeout=self._compression_timeout,
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "Compression timed out after %.0fs; falling back to uncompressed",
+                                self._compression_timeout,
+                            )
+                            token_count = count_tokens_messages(view.messages, view.model)
+                            result = CompressResult(
+                                messages=list(view.messages),
+                                tokens_before=token_count,
+                                tokens_after=token_count,
+                                tokens_saved=0,
+                                transforms_applied=["compression_timeout"],
+                                warnings=[f"compression timed out after {self._compression_timeout:.0f}s"],
+                            )
                     quality: float | None = None
                     if self._quality_evaluator is not None:
                         try:

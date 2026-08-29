@@ -34,7 +34,7 @@ import json
 import re
 from typing import Any
 
-from .balanced_end import find_balanced_end
+from .balanced_end import find_balanced_end_bytes
 
 # Minimum JSON size before canonicalization is worth the CPU cost.
 # Small JSON fragments (< 30 chars) are unlikely to dominate token counts.
@@ -170,22 +170,25 @@ class JsonCanonicalizer:
     def _canonicalize_text(self, text: str) -> tuple[str, int]:
         """Find and canonicalize all JSON spans in text.
 
+        Spans are located as byte offsets (see ``_find_json_spans``) and
+        spliced in the UTF-8 encoding, so non-ASCII content before a span
+        cannot shift offsets.
+
         Returns (canonicalized_text, count_of_canonicalized_spans).
         """
-        spans = list(_find_json_spans(text))
+        spans = _find_json_spans(text)
         if not spans:
             return text, 0
 
         # Apply canonicalization from end to start to preserve offsets
-        result = text
+        result_b = bytearray(text.encode("utf-8"))
         count = 0
         for start, end in reversed(spans):
-            span = result[start:end]
-            if len(span) > _MAX_CANONICALIZE_BYTES:
+            if end - start > _MAX_CANONICALIZE_BYTES:
                 continue
 
             try:
-                parsed = json.loads(span)
+                parsed = json.loads(bytes(result_b[start:end]))
             except (json.JSONDecodeError, ValueError):
                 continue
 
@@ -194,10 +197,10 @@ class JsonCanonicalizer:
                 continue
 
             canonical_text = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
-            result = result[:start] + canonical_text + result[end:]
+            result_b[start:end] = canonical_text.encode("utf-8")
             count += 1
 
-        return result, count
+        return result_b.decode("utf-8"), count
 
     def _canonicalize_value(self, value: Any) -> Any:
         """Canonicalize a parsed JSON value in place.
@@ -292,37 +295,76 @@ class JsonCanonicalizer:
         return 0
 
 
+# ASCII bytes that, when they precede '{' or '[', mark code/templating
+# positions rather than JSON (letters and '$' — mirrors the str-level
+# ``isalpha()`` pre-filter; UTF-8 continuation bytes are >= 0x80 so they
+# never match and simply cost one bounded scan).
+_CODE_PRECEDING = (
+    frozenset(range(ord("A"), ord("Z") + 1))
+    | frozenset(range(ord("a"), ord("z") + 1))
+    | {ord("$")}
+)
+
+_MAX_JSON_SCAN = 32768
+
+# Budget for failed scan work, in bytes. Each failed balanced-end scan can
+# cost up to ``_MAX_JSON_SCAN`` bytes, and brace-heavy non-JSON text (code
+# blocks, log noise, template fragments) can contain thousands of such
+# positions. Without a cap the scanner runs in O(candidates *
+# _MAX_JSON_SCAN) — a 1MB log with 60k stray '{' took >60s. The cap bounds
+# the worst case to ~128 full scans (≈4MB scanned, single-digit ms with
+# Numba, ≤~50ms on the Python fallback). Legitimate documents are
+# unaffected: a valid JSON span is consumed whole (i jumps past it), so it
+# never contributes to failed work.
+_MAX_FAILED_SCAN_BYTES = 128 * _MAX_JSON_SCAN
+
+
 def _find_json_spans(text: str) -> list[tuple[int, int]]:
     """Find balanced JSON spans in text.
 
     Uses the same approach as ``route_embedded_json`` but without
     the compression dispatch — we just need the span boundaries.
+
+    Operates on the UTF-8 encoding and returns **byte offsets**, so a
+    non-ASCII character before a span cannot shift the scan (the str-level
+    balanced-end finder conflated character and byte offsets).
     """
-    spans = []
+    spans: list[tuple[int, int]] = []
+    barr = bytearray(text.encode("utf-8"))
     i = 0
-    n = len(text)
-    MAX_JSON_SCAN = 32768
+    n = len(barr)
+    failed_scan_bytes = 0
 
     while i < n:
-        c = text[i]
-        if c in "{}[":
+        c = barr[i]
+        if c == 123 or c == 91:  # '{' or '['
             # Skip code/templating positions
-            if i > 0 and (text[i - 1].isalpha() or text[i - 1] == "$"):
+            if i > 0 and barr[i - 1] in _CODE_PRECEDING:
                 i += 1
                 continue
 
-            # Quick size check
-            end = find_balanced_end(text, i, max_scan=MAX_JSON_SCAN)
+            end = find_balanced_end_bytes(barr, i, _MAX_JSON_SCAN)
             if end is not None:
-                span = text[i:end]
+                span = bytes(barr[i:end])
                 if len(span) >= _MIN_CANONICALIZE_BYTES:
                     try:
                         json.loads(span)
+                    except (json.JSONDecodeError, ValueError):
+                        failed_scan_bytes += end - i
+                    else:
                         spans.append((i, end))
                         i = end
                         continue
-                    except (json.JSONDecodeError, ValueError):
-                        pass
+                else:
+                    # Valid but too small to be worth canonicalizing —
+                    # nothing ≥ MIN can nest inside a valid span this
+                    # small, so skip past it instead of rescanning.
+                    i = end
+                    continue
+            else:
+                failed_scan_bytes += min(_MAX_JSON_SCAN, n - i)
+            if failed_scan_bytes > _MAX_FAILED_SCAN_BYTES:
+                break
         i += 1
 
     return spans

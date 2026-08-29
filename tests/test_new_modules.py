@@ -107,6 +107,26 @@ def test_recursive_json_already_compressed():
     assert routed is None
 
 
+def test_recursive_json_brace_heavy_text_is_bounded():
+    """Brace-heavy non-JSON text must not blow up the span scanner.
+
+    Regression: without the failed-scan budget this was
+    O(candidates * MAX_JSON_SCAN) and could pin a worker CPU.
+    """
+    import time
+
+    text = ("lorem ipsum dolor sit amet " + "{" * 5) * 100_000
+    text = text[:1_000_000]
+    assert text.count("{") > 100_000
+
+    start = time.monotonic()
+    routed = route_embedded_json(text, lambda x: x)
+    elapsed = time.monotonic() - start
+
+    assert routed is None
+    assert elapsed < 5.0, f"route_embedded_json took {elapsed:.1f}s — unbounded?"
+
+
 # ---------------------------------------------------------------------------
 # Lossless compaction
 # ---------------------------------------------------------------------------

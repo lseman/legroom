@@ -15,7 +15,11 @@ stores).
 from __future__ import annotations
 
 import json
+import logging
+import os
+import signal
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, fields
@@ -28,6 +32,30 @@ from ..runtime.compress import compress
 from ..runtime.config import CompressConfig, CompressResult
 from .calibration import CalibrationConfig as _CalibrationConfig
 from .calibration import CalibrationController
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+
+
+class RequestTimeoutError(Exception):
+    """A single request exceeded the worker's wall-clock budget."""
+
+
+def _default_request_timeout() -> float:
+    try:
+        value = float(os.environ.get("LEGROOM_WORKER_TIMEOUT", ""))
+    except ValueError:
+        return _DEFAULT_REQUEST_TIMEOUT_SECONDS
+    return value if value >= 0 else _DEFAULT_REQUEST_TIMEOUT_SECONDS
+
+
+def _on_main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
+def _alarm_handler(signum: int, frame: Any) -> None:
+    raise RequestTimeoutError()
 
 # ── Config fields ────────────────────────────────────────────────────────────
 
@@ -594,21 +622,72 @@ def _response(request: object) -> dict[str, Any]:
 # ── Serve loop ───────────────────────────────────────────────────────────────
 
 
-def serve(input_stream: TextIO = sys.stdin, output_stream: TextIO = sys.stdout) -> None:
-    """Serve requests until stdin reaches EOF."""
+def serve(
+    input_stream: TextIO = sys.stdin,
+    output_stream: TextIO = sys.stdout,
+    request_timeout: float | None = None,
+) -> None:
+    """Serve requests until stdin reaches EOF.
+
+    Each request is bounded by ``request_timeout`` wall-clock seconds
+    (default: 30, override with ``LEGROOM_WORKER_TIMEOUT``). A request
+    that exceeds the budget gets an error response instead of wedging
+    the worker — previously a single pathological input (e.g. a document
+    that triggered an infinite loop in the compression pipeline) pinned
+    the CPU forever and left every queued client request hanging.
+    """
+    if request_timeout is None:
+        request_timeout = _default_request_timeout()
+    timeout_active = False
+    if request_timeout > 0 and _on_main_thread():
+        try:
+            signal.signal(signal.SIGALRM, _alarm_handler)
+            timeout_active = True
+        except (OSError, ValueError):
+            # Embedded on a non-main thread or unsupported platform —
+            # serve without a per-request watchdog.
+            timeout_active = False
+
     for line in input_stream:
         if not line.strip():
             continue
         request_id: object = None
+        started = time.monotonic()
+        if timeout_active:
+            signal.setitimer(signal.ITIMER_REAL, request_timeout)
         try:
             request = json.loads(line)
             if isinstance(request, dict):
                 request_id = request.get("id")
             response = _response(request)
+        except RequestTimeoutError:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "Request %s timed out after %.1fs (budget %.0fs); "
+                "returning error and staying alive",
+                request_id,
+                elapsed,
+                request_timeout,
+            )
+            response = {
+                "id": request_id,
+                "ok": False,
+                "error": f"request timed out after {request_timeout:.0f}s",
+            }
         except (json.JSONDecodeError, TypeError, ValueError) as error:
             response = {"id": request_id, "ok": False, "error": str(error)}
         except Exception as error:  # noqa: BLE001
             response = {"id": request_id, "ok": False, "error": f"worker error: {error}"}
+        finally:
+            if timeout_active:
+                # Ignore the alarm while arming the reset: if the alarm
+                # fires in the exact window of the setitimer call, the
+                # handler's exception must not escape and kill the worker.
+                try:
+                    previous = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                finally:
+                    signal.signal(signal.SIGALRM, previous)
         output_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
         output_stream.flush()
 
