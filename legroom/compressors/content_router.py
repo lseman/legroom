@@ -12,11 +12,16 @@ from ..analysis.tokenizer import count_tokens
 from .code_compressor import CodeCompressor
 from .compressor_registry import CompressOutput
 from .content_detector import ContentDetector
+from .csv_compressor import CSVCompressor
+from .git_diff_compressor import GitDiffCompressor
+from .html_compressor import HTMLCompressor
 from .log_compressor import LogCompressor
+from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
 from .smart_crusher import SmartCrusher, SmartCrusherConfig
 from .text_compressor import TextCompressor
+from .yaml_compressor import YAMLCompressor
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +80,11 @@ class ContentRouter:
         self._search_compressor = SearchCompressor()
         self._code_compressor = CodeCompressor()
         self._text_compressor = TextCompressor()
+        self._markdown_compressor = MarkdownCompressor()
+        self._html_compressor = HTMLCompressor()
+        self._csv_compressor = CSVCompressor()
+        self._yaml_compressor = YAMLCompressor()
+        self._git_diff_compressor = GitDiffCompressor()
         self._cache = CompressionCache(max_size=cache_size)
 
         # Opt-in, best-effort: missing optional deps or model files just
@@ -151,6 +161,16 @@ class ContentRouter:
             output = self._compress_search(content, source_hint, model)
         elif content_type == "code":
             output = self._compress_code(content, source_hint, model)
+        elif content_type == "markdown":
+            output = self._compress_markdown(content, source_hint, model)
+        elif content_type == "html":
+            output = self._compress_html(content, source_hint, model)
+        elif content_type == "csv":
+            output = self._compress_csv(content, source_hint, model)
+        elif content_type == "yaml":
+            output = self._compress_yaml(content, source_hint, model)
+        elif content_type == "git_diff":
+            output = self._compress_git_diff(content, source_hint, model)
         else:
             output = self._compress_text(content, source_hint, model)
 
@@ -203,6 +223,45 @@ class ContentRouter:
         output = self._code_compressor.compress(content, source_hint, model)
         if output:
             output.content_type = "code"
+        return output
+
+    def _compress_markdown(
+        self, content: str, source_hint: str, model: str
+    ) -> CompressOutput | None:
+        """Compress Markdown content."""
+        output = self._markdown_compressor.compress(content, source_hint, model)
+        if output:
+            output.content_type = "markdown"
+        return output
+
+    def _compress_html(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+        """Compress HTML content."""
+        output = self._html_compressor.compress(content, source_hint, model)
+        if output:
+            output.content_type = "html"
+        return output
+
+    def _compress_csv(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+        """Compress CSV/tabular content."""
+        output = self._csv_compressor.compress(content, source_hint, model)
+        if output:
+            output.content_type = "csv"
+        return output
+
+    def _compress_yaml(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+        """Compress YAML content."""
+        output = self._yaml_compressor.compress(content, source_hint, model)
+        if output:
+            output.content_type = "yaml"
+        return output
+
+    def _compress_git_diff(
+        self, content: str, source_hint: str, model: str
+    ) -> CompressOutput | None:
+        """Compress git diff content."""
+        output = self._git_diff_compressor.compress(content, source_hint, model)
+        if output:
+            output.content_type = "git_diff"
         return output
 
     def _compress_text(self, content: str, source_hint: str, model: str) -> CompressOutput | None:

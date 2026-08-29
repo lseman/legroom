@@ -5,10 +5,14 @@ from .code_compressor import CodeCompressor
 from .compressor_registry import CompressInput, CompressOutput
 from .content_detector import ContentDetector
 from .content_router import CompressionCache, ContentRouter
+from .csv_compressor import CSVCompressor
+from .git_diff_compressor import GitDiffCompressor
+from .html_compressor import HTMLCompressor
 from .json_canonicalizer import JsonCanonicalizer, JsonCanonicalizeResult
 from .kv_cache_fingerprinter import KVCacheFingerprint, KVCacheFingerprinter
 from .log_compressor import LogCompressor
 from .lossless_compaction import LosslessResult, compact_lossless
+from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .recursive_json import route_embedded_json
 from .search_compressor import SearchCompressor
@@ -20,14 +24,18 @@ from .token_boundary_aligner import TokenBoundaryAligner, TokenBoundaryAlignResu
 from .token_normalizer import TokenNormalizationResult, TokenNormalizer
 from .tool_schema_canonicalizer import ToolSchemaCanonicalizer, ToolSchemaCanonicalizeResult
 from .whitespace_canonicalizer import WhitespaceCanonicalizer, WhitespaceCanonicalizeResult
+from .yaml_compressor import YAMLCompressor
 
 __all__ = [
+    "CSVCompressor",
     "CodeCompressor",
     "CompressInput",
     "CompressOutput",
     "CompressionCache",
     "ContentDetector",
     "ContentRouter",
+    "GitDiffCompressor",
+    "HTMLCompressor",
     "JsonCanonicalizeResult",
     "JsonCanonicalizer",
     "KVCacheFingerprint",
@@ -35,6 +43,7 @@ __all__ = [
     "LogCompressor",
     "LosslessResult",
     "MLTextCompressor",
+    "MarkdownCompressor",
     "SearchCompressor",
     "SemanticDedup",
     "SemanticDedupResult",
@@ -51,6 +60,7 @@ __all__ = [
     "ToolSchemaCanonicalizer",
     "WhitespaceCanonicalizeResult",
     "WhitespaceCanonicalizer",
+    "YAMLCompressor",
     "compact_lossless",
     "compute_optimal_k",
     "count_unique_simhash",
