@@ -79,6 +79,16 @@ def compress(
         strict=cfg.strict,
         stable_prefix_cache_enabled=cfg.stable_prefix_cache_enabled,
         stable_prefix_cache_maxsize=cfg.stable_prefix_cache_maxsize,
+        llm_summarize_enabled=cfg.llm_summarize_enabled,
+        llm_api_base=cfg.llm_api_base,
+        llm_model=cfg.llm_model,
+        llm_api_key=cfg.llm_api_key,
+        llm_timeout=cfg.llm_timeout,
+        calibration_enabled=cfg.calibration_enabled,
+        calibration_window_size=cfg.calibration_window_size,
+        calibration_min_samples=cfg.calibration_min_samples,
+        calibration_decay_factor=cfg.calibration_decay_factor,
+        calibration_output_path=cfg.calibration_output_path,
     )
 
     # Inject shared prefix cache if provided (for proxy reuse across requests)

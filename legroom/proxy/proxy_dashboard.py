@@ -405,6 +405,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             border: 1px solid rgba(167,139,250,0.15);
         }
 
+        .badge {
+            padding: 3px 10px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            display: inline-block;
+        }
+        .badge-success {
+            background: rgba(52,211,153,0.1);
+            color: var(--accent-green);
+            border: 1px solid rgba(52,211,153,0.15);
+        }
+        .badge-muted {
+            background: rgba(255,255,255,0.05);
+            color: var(--text-secondary);
+            border: 1px solid rgba(255,255,255,0.08);
+        }
+
         /* Breakdown */
         .breakdown-bar {
             height: 6px;
@@ -671,6 +689,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </div>
         </div>
 
+
+        <!-- Phase Reports -->
+        <div class="section">
+            <div class="section-header">
+                <h2>Phase Reports</h2>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Phase</th>
+                            <th>Status</th>
+                            <th>Before</th>
+                            <th>After</th>
+                            <th>Delta</th>
+                            <th>Latency</th>
+                            <th>Confidence</th>
+                        </tr>
+                    </thead>
+                    <tbody id="phase-reports-body">
+                        <tr><td colspan="7" class="empty-state"><span class="emoji">📋</span>No phase data</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Calibration -->
+        <div class="section">
+            <div class="section-header">
+                <h2>Calibration</h2>
+                <span class="count" id="calibration-count">0</span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Strategy</th>
+                            <th>Content Type</th>
+                            <th>Samples</th>
+                            <th>Avg Ratio</th>
+                            <th>Avg Quality</th>
+                            <th>Success Rate</th>
+                            <th>Aggressiveness</th>
+                        </tr>
+                    </thead>
+                    <tbody id="calibration-body">
+                        <tr><td colspan="7" class="empty-state"><span class="emoji">📊</span>No calibration data</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
         <!-- Chart -->
         <div class="section">
             <div class="section-header">
@@ -858,6 +927,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                     fetch('/api/ccr').then(r => r.json()),
                 ]);
                 updateStats(stats, ccr);
+                updatePhaseReports(stats.phase_reports);
+                updateCalibration(stats.calibration);
                 updateHistory(history);
                 updateLifecycle(lifecycle);
                 document.getElementById('header-time').textContent = new Date(stats.last_updated * 1000).toLocaleTimeString();
@@ -993,6 +1064,63 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 lb.innerHTML = '<div class="empty-state" style="grid-column:1/-1;"><span class="emoji">🔄</span>No lifecycle data</div>';
             }
         }
+
+        function updatePhaseReports(phaseReports) {
+            const tbody = document.getElementById('phase-reports-body');
+            if (!phaseReports || !phaseReports.phase_status) {
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-state"><span class="emoji">📋</span>No phase data</td></tr>';
+                return;
+            }
+            tbody.innerHTML = '';
+            const status = phaseReports.phase_status;
+            const latency = phaseReports.phase_latency_ms;
+            const delta = phaseReports.phase_token_delta;
+            const phases = [...new Set([...Object.keys(status).map(k => k.split(':')[0])])];
+            phases.forEach(phase => {
+                const total = Object.values(status).filter((v, i) => Object.keys(status)[i].split(':')[0] === phase).reduce((a, b) => a + b, 0);
+                const applied = status[[phase, 'applied']] || 0;
+                const tokenDelta = delta[phase] || 0;
+                const totalLatency = latency[phase] || 0;
+                const tr = document.createElement('tr');
+                const deltaColor = tokenDelta < 0 ? 'var(--accent-green)' : 'var(--accent-red)';
+                tr.innerHTML = `
+                    <td style="font-weight:600;">${phase}</td>
+                    <td><span class="badge badge-success">${total}</span></td>
+                    <td>${total.toLocaleString()}</td>
+                    <td>${applied > 0 ? '✓' : '—'}</td>
+                    <td style="color:${deltaColor};">${tokenDelta > 0 ? '+' : ''}${tokenDelta.toLocaleString()}</td>
+                    <td>${(totalLatency / (total || 1)).toFixed(1)}ms</td>
+                    <td>${(total > 0 ? applied / total * 100 : 0).toFixed(0)}%</td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        function updateCalibration(calibration) {
+            const tbody = document.getElementById('calibration-body');
+            const countEl = document.getElementById('calibration-count');
+            if (!calibration || !calibration.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-state"><span class="emoji">📊</span>No calibration data</td></tr>';
+                countEl.textContent = '0';
+                return;
+            }
+            tbody.innerHTML = '';
+            countEl.textContent = calibration.length;
+            calibration.forEach(snap => {
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td style="font-weight:600;">${snap.strategy}</td>
+                    <td>${snap.content_type}</td>
+                    <td>${snap.sample_count}</td>
+                    <td>${snap.avg_ratio ? (snap.avg_ratio * 100).toFixed(1) + '%' : '—'}</td>
+                    <td>${snap.avg_quality ? snap.avg_quality.toFixed(2) : '—'}</td>
+                    <td>${snap.success_rate ? (snap.success_rate * 100).toFixed(0) + '%' : '—'}</td>
+                    <td>${snap.recommended_aggressiveness !== undefined ? snap.recommended_aggressiveness.toFixed(2) : '—'}</td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
 
         // ── Helpers ────────────────────────────────────────────
         function animate(id, target) {

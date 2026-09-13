@@ -14,6 +14,7 @@ from .log_compressor import LogCompressor
 from .lossless_compaction import LosslessResult, compact_lossless
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
+from .llm_summarizer import LLMSummarizer, LLMSummaryResult
 from .recursive_json import route_embedded_json
 from .search_compressor import SearchCompressor
 from .semantic_dedup import SemanticDedup, SemanticDedupResult
@@ -23,7 +24,8 @@ from .text_compressor import TextCompressor
 from .token_boundary_aligner import TokenBoundaryAligner, TokenBoundaryAlignResult
 from .token_normalizer import TokenNormalizationResult, TokenNormalizer
 from .tool_schema_canonicalizer import ToolSchemaCanonicalizer, ToolSchemaCanonicalizeResult
-from .whitespace_canonicalizer import WhitespaceCanonicalizer, WhitespaceCanonicalizeResult
+from .tool_schema_compressor import ToolSchemaCompressor, ToolSchemaCompressResult
+from .whitespace_canonicalizer import WhitespaceCanonicalizer
 from .yaml_compressor import YAMLCompressor
 
 __all__ = [
@@ -58,11 +60,13 @@ __all__ = [
     "TokenNormalizer",
     "ToolSchemaCanonicalizeResult",
     "ToolSchemaCanonicalizer",
-    "WhitespaceCanonicalizeResult",
+    "ToolSchemaCompressResult",
+    "ToolSchemaCompressor",
     "WhitespaceCanonicalizer",
     "YAMLCompressor",
     "compact_lossless",
     "compute_optimal_k",
     "count_unique_simhash",
-    "route_embedded_json",
+    "LLMSummaryResult",
+    "LLMSummarizer",
 ]

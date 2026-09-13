@@ -98,6 +98,22 @@ class CompressConfig:
     risk_policy_enabled: bool = True
     # Phase names disabled by an external calibration controller.
     disabled_phases: tuple[str, ...] = ()
+    # Phase names disabled by an external calibration controller.
+    # LLM-powered text summarization for deep context compression.
+    # Uses an OpenAI-compatible API to generate compressed summaries.
+    # Falls back to TF-IDF TextCompressor when the API is unavailable.
+    llm_summarize_enabled: bool = False
+    llm_api_base: str | None = None
+    llm_model: str = "gpt-4o"
+    llm_api_key: str | None = None
+    llm_timeout: float = 30.0
+    # Compression calibration — adaptive compression based on outcomes.
+    # Tracks compression quality over time and adjusts aggressiveness.
+    calibration_enabled: bool = False
+    calibration_window_size: int = 100
+    calibration_min_samples: int = 10
+    calibration_decay_factor: float = 0.95
+    calibration_output_path: str | None = None
 
 
 @dataclass

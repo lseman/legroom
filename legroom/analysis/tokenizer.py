@@ -31,6 +31,64 @@ _MODEL_TO_ENCODING: dict[str, str] = {
     "claude-3-5-sonnet": "cl100k_base",
     "claude-3-opus": "cl100k_base",
     "claude-3-haiku": "cl100k_base",
+    # Claude 3.5/4 family (tiktoken cl100k_base is a reasonable approximation)
+    "claude-3-5-sonnet-latest": "cl100k_base",
+    "claude-3-5-haiku": "cl100k_base",
+    "claude-3-7-sonnet": "cl100k_base",
+    "claude-3-7-sonnet-latest": "cl100k_base",
+    "claude-4-0": "cl100k_base",
+    "claude-4-sonnet": "cl100k_base",
+    "claude-sonnet-4-0-20250514": "cl100k_base",
+    "claude-opus-4-0": "cl100k_base",
+    "claude-opus-4-0-20250514": "cl100k_base",
+    "claude-haiku-4-0": "cl100k_base",
+    # Claude 3 family
+    "claude-3-opus-20240229": "cl100k_base",
+    "claude-3-sonnet-20240229": "cl100k_base",
+    "claude-3-haiku-20240307": "cl100k_base",
+    # Google Gemini family
+    "gemini-2.0-flash": "cl100k_base",
+    "gemini-2.5-pro": "cl100k_base",
+    "gemini-2.5-flash": "cl100k_base",
+    "gemini-1.5-pro": "cl100k_base",
+    "gemini-1.5-flash": "cl100k_base",
+    # OpenAI o-series
+    "o1": "o200k_base",
+    "o1-mini": "o200k_base",
+    "o3-mini": "o200k_base",
+    "o4-mini": "o200k_base",
+    "o1-preview": "cl100k_base",
+    "o1-mini": "cl100k_base",
+    # OpenAI GPT-4 Turbo and variants
+    "gpt-4-turbo": "cl100k_base",
+    "gpt-4-turbo-preview": "cl100k_base",
+    "gpt-4-0125": "cl100k_base",
+    "gpt-4-1106": "cl100k_base",
+    # Mistral models
+    "mistral-large": "cl100k_base",
+    "mistral-small": "cl100k_base",
+    "codestral": "cl100k_base",
+    # Meta/Llama
+    "llama-3": "cl100k_base",
+    "llama-3.1": "cl100k_base",
+    "llama-3.3": "cl100k_base",
+    "llama-4": "cl100k_base",
+    # Qwen
+    "qwen-2.5": "cl100k_base",
+    "qwen-3": "cl100k_base",
+    # Anthropic Claude 3.5/4 variants
+    "claude-3-5-haiku-latest": "cl100k_base",
+    "claude-3-7-sonnet-20250219": "cl100k_base",
+    "claude-4-sonnet-20250514": "cl100k_base",
+    # Google Gemini 3.x
+    "gemini-3.0-flash": "cl100k_base",
+    "gemini-3.0-pro": "cl100k_base",
+    # Cohere
+    "command-r": "cl100k_base",
+    "command-r-plus": "cl100k_base",
+    # Amazon Nova
+    "nova-lite": "cl100k_base",
+    "nova-pro": "cl100k_base",
 }
 
 # Pre-loaded encodings to avoid repeated registry lookups.

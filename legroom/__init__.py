@@ -19,6 +19,7 @@ from .analysis.task_replay import (
     TaskRunnerProtocolError,
     TaskRunResult,
 )
+from .analysis.calibration import CalibrationStats, CompressionCalibration, CompressionOutcome
 
 # CCR
 from .ccr.compression_store import CompressionStore
@@ -41,8 +42,8 @@ from .compressors import (
     JsonCanonicalizeResult,
     LogCompressor,
     LosslessResult,
-    MLTextCompressor,
-    SearchCompressor,
+    LLMSummarizer,
+    LLMSummaryResult,
     SemanticDedup,
     SemanticDedupResult,
     SeqNormalizeResult,
@@ -50,8 +51,11 @@ from .compressors import (
     SmartCrusher,
     SmartCrusherConfig,
     TextCompressor,
+    ToolSchemaCompressor,
+    ToolSchemaCompressResult,
     ToolSchemaCanonicalizer,
     ToolSchemaCanonicalizeResult,
+    WhitespaceCanonicalizer,
     compact_lossless,
     compute_optimal_k,
     count_unique_simhash,
@@ -107,6 +111,7 @@ __all__ = [
     "TextCompressor",
     "ToolSchemaCanonicalizeResult",
     "ToolSchemaCanonicalizer",
+    "WhitespaceCanonicalizer",
     "TransformPipeline",
     "TransformResult",
     "__version__",

@@ -117,6 +117,7 @@ def test_pipeline_exposes_standard_report_for_each_enabled_phase():
         "cross_turn_dedup",
         "semantic_dedup",
         "kv_cache_optimization",
+        "tool_schema_compression",
         "Compression",
         "thinking_compactor",
         "ccr_tool_injection",

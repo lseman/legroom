@@ -27,9 +27,11 @@ from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from ..ccr.tool_injection import CCRToolInjector
 from ..compressors.compressor_registry import _compute_salience
+from ..analysis.calibration import CompressionCalibration
 from ..compressors.content_detector import ContentDetector
 from ..compressors.content_router import ContentRouter
 from ..compressors.json_canonicalizer import JsonCanonicalizer
+from ..compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
 from ..compressors.kv_cache_fingerprinter import KVCacheFingerprinter
 from ..compressors.kv_cache_optimizer import KVOptimizer
 from ..compressors.lossless_compaction import compact_lossless
@@ -39,7 +41,7 @@ from ..compressors.semantic_dedup import SemanticDedup, SemanticDedupResult
 from ..compressors.sequential_normalizer import SequentialNumberNormalizer
 from ..compressors.token_boundary_aligner import TokenBoundaryAligner
 from ..compressors.token_normalizer import TokenNormalizer
-from ..compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
+from ..compressors.tool_schema_compressor import ToolSchemaCompressor
 from ..output.shaper import OutputShaper
 from .config import CompressConfig
 from .ir import Conversation
@@ -272,6 +274,16 @@ class CompressPhase:
         ml_retention_threshold: float = 0.5,
         ml_min_compression_ratio: float = 0.1,
         max_workers: int = 4,
+        llm_summarize_enabled: bool = False,
+        llm_api_base: str | None = None,
+        llm_model: str = "gpt-4o",
+        llm_api_key: str | None = None,
+        llm_timeout: float = 30.0,
+        calibration_enabled: bool = False,
+        calibration_window_size: int = 100,
+        calibration_min_samples: int = 10,
+        calibration_decay_factor: float = 0.95,
+        calibration_output_path: str | None = None,
     ) -> None:
         self._router = ContentRouter(
             adaptive_sizing=adaptive_sizing,
@@ -281,8 +293,23 @@ class CompressPhase:
             ml_tokenizer_path=ml_tokenizer_path,
             ml_retention_threshold=ml_retention_threshold,
             ml_min_compression_ratio=ml_min_compression_ratio,
+            llm_summarize_enabled=llm_summarize_enabled,
+            llm_api_base=llm_api_base,
+            llm_model=llm_model,
+            llm_api_key=llm_api_key,
+            llm_timeout=llm_timeout,
         )
         self._cache = cache or ContentHashCache()
+
+        # Compression calibration — optional, records outcomes for adaptive compression.
+        self._calibration: CompressionCalibration | None = None
+        if calibration_enabled:
+            self._calibration = CompressionCalibration(
+                window_size=calibration_window_size,
+                min_samples_for_confidence=calibration_min_samples,
+                decay_factor=calibration_decay_factor,
+                output_path=calibration_output_path,
+            )
         self._detector = ContentDetector()
         self._max_workers = max_workers
 
@@ -342,6 +369,19 @@ class CompressPhase:
             if content != original_content and not query_terms:
                 self._cache.put(original_content, content)
 
+
+            # Record calibration outcome if enabled
+            if self._calibration is not None and compressor_output:
+                strategy = compressor_output.strategy
+                content_type = compressor_output.content_type or "text"
+                ratio = compressor_output.compressed_token_count / max(compressor_output.original_token_count, 1)
+                self._calibration.record(
+                    strategy=strategy,
+                    content_type=content_type,
+                    ratio=ratio,
+                    success=True,
+                    quality_score=1.0,  # TODO: compute actual quality score
+                )
         return {**msg, "content": content}
 
     def apply(
@@ -435,6 +475,16 @@ class TransformPipeline:
         ml_model_path: str | None = None,
         ml_tokenizer_path: str | None = None,
         ml_retention_threshold: float = 0.5,
+        llm_summarize_enabled: bool = False,
+        llm_api_base: str | None = None,
+        llm_model: str = "gpt-4o",
+        llm_api_key: str | None = None,
+        llm_timeout: float = 30.0,
+        calibration_enabled: bool = False,
+        calibration_window_size: int = 100,
+        calibration_min_samples: int = 10,
+        calibration_decay_factor: float = 0.95,
+        calibration_output_path: str | None = None,
         ml_min_compression_ratio: float = 0.1,
         compression_store: CompressionStore | None = None,
         semantic_dedup_enabled: bool = False,
@@ -476,6 +526,16 @@ class TransformPipeline:
             ml_tokenizer_path=ml_tokenizer_path,
             ml_retention_threshold=ml_retention_threshold,
             ml_min_compression_ratio=ml_min_compression_ratio,
+            llm_summarize_enabled=llm_summarize_enabled,
+            llm_api_base=llm_api_base,
+            llm_model=llm_model,
+            llm_api_key=llm_api_key,
+            llm_timeout=llm_timeout,
+            calibration_enabled=calibration_enabled,
+            calibration_window_size=calibration_window_size,
+            calibration_min_samples=calibration_min_samples,
+            calibration_decay_factor=calibration_decay_factor,
+            calibration_output_path=calibration_output_path,
         )
         self.thinking_compactor = ThinkingCompactor()
         self.output_shaper = OutputShaper(verbosity_level=verbosity_level)
@@ -616,6 +676,26 @@ class TransformPipeline:
             logger.warning("%s failed: %s", name, outcome.report.error)
         return outcome.messages
 
+    def _compress_tool_schemas(
+        self,
+        messages: list[dict[str, Any]],
+        model: str = "gpt-4o",
+    ) -> list[dict[str, Any]]:
+        """Compress tool schemas in message content."""
+        compressor = ToolSchemaCompressor()
+        compressed, result = compressor.compress_messages(messages, model=model)
+        if result.references_created > 0:
+            logger.debug(
+                "Tool schema compression: %s schemas extracted, "
+                "%s deduplicated, %s refs created, "
+                "%d tokens saved",
+                result.schemas_extracted,
+                result.schemas_deduplicated,
+                result.references_created,
+                result.tokens_saved,
+            )
+        return compressed
+
     def apply(
         self,
         messages: list[dict[str, Any]],
@@ -636,7 +716,6 @@ class TransformPipeline:
         # default (notably the proxy's protect_recent=0).
         if config.use_model_profile:
             config = apply_profile(model, config)
-
         risk_policy = RiskPolicy()
         risk_assessment = (
             risk_policy.assess(Conversation.from_mappings(messages))
@@ -1115,6 +1194,20 @@ class TransformPipeline:
                 confidence=0.8,
             )
 
+        # Phase 2.95: Tool schema compression
+        # Deduplicates and compresses tool schemas in message content.
+        # Tool definitions (often 10-50KB) are repeated every request —
+        # this phase replaces duplicate schemas with compact references
+        # like [tool:calc_temperature] and injects a consolidated header.
+        current_messages = self._run_phase(
+            name="tool_schema_compression",
+            transform_name="tool_schema_compression",
+            messages=current_messages,
+            transform=lambda value: self._compress_tool_schemas(value, model),
+            model=model,
+            protected_spans=protected_spans,
+            confidence=1.0,
+        )
         # Phase 3: Compression
         if self.compress_enabled:
             current_messages = self._run_phase(

@@ -685,6 +685,11 @@ class LegroomProxy:
             },
             "calibration": [asdict(snapshot) for snapshot in self._calibration.snapshots()],
             "uptime_seconds": round(__import__("time").time() - self._metrics.started_at, 3),
+            "phase_reports": {
+                "phase_status": dict(self._metrics.phase_status),
+                "phase_latency_ms": dict(self._metrics.phase_latency_ms),
+                "phase_token_delta": dict(self._metrics.phase_token_delta),
+            },
         })
 
     async def _get_liveness(self) -> JSONResponse:

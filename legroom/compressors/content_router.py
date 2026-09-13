@@ -19,8 +19,9 @@ from .log_compressor import LogCompressor
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
-from .smart_crusher import SmartCrusher, SmartCrusherConfig
 from .text_compressor import TextCompressor
+from .smart_crusher import SmartCrusher, SmartCrusherConfig
+from .llm_summarizer import LLMSummarizer
 from .yaml_compressor import YAMLCompressor
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,11 @@ class ContentRouter:
         ml_tokenizer_path: str | None = None,
         ml_retention_threshold: float = 0.5,
         ml_min_compression_ratio: float = 0.1,
+        llm_summarize_enabled: bool = False,
+        llm_api_base: str | None = None,
+        llm_model: str = "gpt-4o",
+        llm_api_key: str | None = None,
+        llm_timeout: float = 30.0,
     ) -> None:
         self._detector = ContentDetector()
         self._crusher = SmartCrusher(
@@ -100,6 +106,18 @@ class ContentRouter:
                 )
             except ImportError as e:
                 logger.warning(f"ML compression requested but unavailable: {e}")
+
+        # LLM-powered text summarization — optional, best-effort.
+        # If api_key is None, summarization is disabled and falls back
+        # to the TF-IDF TextCompressor for text content.
+        self._llm_summarizer: LLMSummarizer | None = None
+        if llm_summarize_enabled:
+            self._llm_summarizer = LLMSummarizer(
+                api_base=llm_api_base,
+                model=llm_model,
+                api_key=llm_api_key,
+                timeout=llm_timeout,
+            )
 
     def compress(
         self,
@@ -265,17 +283,45 @@ class ContentRouter:
         return output
 
     def _compress_text(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
-        """Compress plain text: lossless whitespace normalization, then
-        optional lossy ML token-retention scoring on top when enabled."""
-        output = self._text_compressor.compress(content, source_hint, model)
-        if output:
-            output.content_type = "text"
-        if self._ml_compressor is None:
-            return output
+        """Compress plain text with quality-gated fallback:
+        TF-IDF (lightweight) → LLM summarizer (deep) → ML token-retention (final pass)."""
+        # Pass 1: TF-IDF sentence scoring (lightweight, no external deps)
+        tfidf_output = self._text_compressor.compress(content, source_hint, model)
+        if tfidf_output:
+            tfidf_output.content_type = "text"
 
-        ml_output = self._ml_compressor.compress(output.compressed, source_hint, model)
-        if ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count:
-            return ml_output
+        # Pass 2: LLM summarization (deep compression, quality-gated)
+        if self._llm_summarizer is not None:
+            llm_result = self._llm_summarizer.compress(
+                content,
+                model=model,
+                fallback=tfidf_output.compressed if tfidf_output else None,
+            )
+            llm_ratio = llm_result.compressed_token_count / max(llm_result.original_token_count, 1)
+            # Use LLM only if it achieved better compression than TF-IDF
+            if tfidf_output and llm_ratio < tfidf_output.compression_ratio:
+                # LLM saved more tokens — use it
+                output = CompressOutput(
+                    compressed=llm_result.compressed,
+                    original_token_count=llm_result.original_token_count,
+                    compressed_token_count=llm_result.compressed_token_count,
+                    strategy="llm_summarize",
+                    content_type="text",
+                )
+            else:
+                # LLM was worse or failed — use TF-IDF
+                output = tfidf_output
+        else:
+            output = tfidf_output
+
+        if output is None:
+            return None
+
+        # Pass 3: ML token-retention (optional final pass)
+        if self._ml_compressor is not None:
+            ml_output = self._ml_compressor.compress(output.compressed, source_hint, model)
+            if ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count:
+                return ml_output
         return output
 
     def get_stats(self) -> dict[str, Any]:
