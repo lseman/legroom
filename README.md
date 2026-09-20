@@ -150,8 +150,8 @@ Point your OpenAI client at the proxy:
 ```python
 from openai import OpenAI
 
-# Point to proxy at 127.0.0.1:8080 (your OpenAI-compatible server)
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="any-key")
+# Point to the proxy (which forwards compressed requests to your server)
+client = OpenAI(base_url="http://127.0.0.1:8888/v1", api_key="any-key")
 # All requests are compressed by the proxy before being forwarded
 response = client.chat.completions.create(model="gpt-4o", messages=messages)
 ```
@@ -161,7 +161,7 @@ Or with `httpx`:
 ```python
 import httpx
 
-async with httpx.AsyncClient(base_url="http://127.0.0.1:8080/v1") as client:
+async with httpx.AsyncClient(base_url="http://127.0.0.1:8888/v1") as client:
     resp = await client.post(
         "/chat/completions",
         json={

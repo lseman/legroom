@@ -10,11 +10,11 @@ from .git_diff_compressor import GitDiffCompressor
 from .html_compressor import HTMLCompressor
 from .json_canonicalizer import JsonCanonicalizer, JsonCanonicalizeResult
 from .kv_cache_fingerprinter import KVCacheFingerprint, KVCacheFingerprinter
+from .llm_summarizer import LLMSummarizer, LLMSummaryResult
 from .log_compressor import LogCompressor
 from .lossless_compaction import LosslessResult, compact_lossless
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
-from .llm_summarizer import LLMSummarizer, LLMSummaryResult
 from .recursive_json import route_embedded_json
 from .search_compressor import SearchCompressor
 from .semantic_dedup import SemanticDedup, SemanticDedupResult
@@ -42,6 +42,8 @@ __all__ = [
     "JsonCanonicalizer",
     "KVCacheFingerprint",
     "KVCacheFingerprinter",
+    "LLMSummarizer",
+    "LLMSummaryResult",
     "LogCompressor",
     "LosslessResult",
     "MLTextCompressor",
@@ -67,6 +69,5 @@ __all__ = [
     "compact_lossless",
     "compute_optimal_k",
     "count_unique_simhash",
-    "LLMSummaryResult",
-    "LLMSummarizer",
+    "route_embedded_json",
 ]

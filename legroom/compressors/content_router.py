@@ -15,13 +15,13 @@ from .content_detector import ContentDetector
 from .csv_compressor import CSVCompressor
 from .git_diff_compressor import GitDiffCompressor
 from .html_compressor import HTMLCompressor
+from .llm_summarizer import LLMSummarizer
 from .log_compressor import LogCompressor
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
-from .text_compressor import TextCompressor
 from .smart_crusher import SmartCrusher, SmartCrusherConfig
-from .llm_summarizer import LLMSummarizer
+from .text_compressor import TextCompressor
 from .yaml_compressor import YAMLCompressor
 
 logger = logging.getLogger(__name__)

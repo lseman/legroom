@@ -83,10 +83,17 @@ class SmartCrusher:
         try:
             data = json.loads(content)
             if isinstance(data, list):
-                data = self._crush_array(data, {}, query_terms or set())
-                compressed = json.dumps(data, separators=(",", ":"))
                 tokens_before = count_tokens(content, model)
+                baseline = json.dumps(data, separators=(",", ":"))
+                baseline_tokens = count_tokens(baseline, model)
+                crushed = self._crush_array(data, {}, query_terms or set())
+                compressed = json.dumps(crushed, separators=(",", ":"))
                 tokens_after = count_tokens(compressed, model)
+                # Never inflate: if crushing did not beat the compact
+                # baseline, fall back to it (whitespace canonicalization
+                # may still save tokens).
+                if tokens_after >= baseline_tokens:
+                    compressed, tokens_after = baseline, baseline_tokens
                 return CompressOutput(
                     compressed=compressed,
                     original_token_count=tokens_before,
@@ -132,9 +139,10 @@ class SmartCrusher:
         groups, item_fingerprints = self._find_value_aware_groups(to_compress)
 
         result = []
+        undersized: list = []
         for group in groups:
             if len(group) < self.config.min_group_size:
-                result.extend(group)
+                undersized.extend(group)
                 continue
 
             # _summarize_group assumes dict items (key/value fields). Groups
@@ -167,6 +175,26 @@ class SmartCrusher:
                 continue
 
             result.append(self._summarize_group(group))
+
+        # Template grouping for items exact-value grouping could not
+        # cluster: record arrays where every row carries a unique id.
+        # Items share a template when they have identical structure; the
+        # summary keeps constant fields once and stores varying fields as
+        # a lossless per-row matrix (one row per item), so no value is
+        # lost. Only done when key_shortening is on — without it the
+        # summary would sample at most max_varying_samples values per
+        # field and be lossy.
+        if self.config.key_shortening and undersized:
+            dict_items = [item for item in undersized if isinstance(item, dict)]
+            non_dict = [item for item in undersized if not isinstance(item, dict)]
+            for tgroup in self._find_template_groups(dict_items):
+                if len(tgroup) < self.config.min_group_size:
+                    result.extend(tgroup)
+                    continue
+                result.append(self._summarize_group(tgroup))
+            result.extend(non_dict)
+        else:
+            result.extend(undersized)
 
         result.extend(relevant)
         result.extend(recent)
@@ -204,6 +232,21 @@ class SmartCrusher:
                 fingerprints[group_id].append(str(type(item)))
                 groups[str(type(item))].append(item)
         return list(groups.values()), fingerprints
+
+    def _find_template_groups(self, items: list) -> list[list]:
+        """Group dict items by structural key (record template).
+
+        Unlike :meth:`_find_value_aware_groups`, this ignores per-row value
+        differences: items that share a structure land in one template group
+        even when every row carries a unique id. Summarizing such a group is
+        lossless — the key-shortening matrix stores one row per item — so no
+        per-row distinction is lost.
+        """
+        by_struct: dict[str, list] = defaultdict(list)
+        for item in items:
+            if isinstance(item, dict):
+                by_struct[self._structural_key(item)].append(item)
+        return list(by_struct.values())
 
     def _structural_key(self, item: dict) -> str:
         """Create a structural fingerprint for an item."""

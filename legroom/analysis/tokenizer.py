@@ -58,7 +58,6 @@ _MODEL_TO_ENCODING: dict[str, str] = {
     "o3-mini": "o200k_base",
     "o4-mini": "o200k_base",
     "o1-preview": "cl100k_base",
-    "o1-mini": "cl100k_base",
     # OpenAI GPT-4 Turbo and variants
     "gpt-4-turbo": "cl100k_base",
     "gpt-4-turbo-preview": "cl100k_base",

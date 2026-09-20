@@ -20,6 +20,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Literal
 
+from ..analysis.calibration import CompressionCalibration
 from ..analysis.cross_turn_dedup import DedupBlock, dedup_blocks
 from ..analysis.query_relevance import latest_query_terms
 from ..analysis.read_lifecycle import ReadLifecycleConfig, classify_reads
@@ -27,11 +28,9 @@ from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from ..ccr.tool_injection import CCRToolInjector
 from ..compressors.compressor_registry import _compute_salience
-from ..analysis.calibration import CompressionCalibration
 from ..compressors.content_detector import ContentDetector
 from ..compressors.content_router import ContentRouter
 from ..compressors.json_canonicalizer import JsonCanonicalizer
-from ..compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
 from ..compressors.kv_cache_fingerprinter import KVCacheFingerprinter
 from ..compressors.kv_cache_optimizer import KVOptimizer
 from ..compressors.lossless_compaction import compact_lossless
@@ -42,6 +41,7 @@ from ..compressors.sequential_normalizer import SequentialNumberNormalizer
 from ..compressors.token_boundary_aligner import TokenBoundaryAligner
 from ..compressors.token_normalizer import TokenNormalizer
 from ..compressors.tool_schema_compressor import ToolSchemaCompressor
+from ..compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
 from ..output.shaper import OutputShaper
 from .config import CompressConfig
 from .ir import Conversation

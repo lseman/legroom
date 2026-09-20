@@ -1,6 +1,7 @@
 """Legroom — Context compression proxy for LLMs."""
 
 from ._version import __version__
+from .analysis.calibration import CalibrationStats, CompressionCalibration, CompressionOutcome
 
 # Analysis utilities
 from .analysis.cross_turn_dedup import DedupBlock, dedup_blocks
@@ -19,7 +20,6 @@ from .analysis.task_replay import (
     TaskRunnerProtocolError,
     TaskRunResult,
 )
-from .analysis.calibration import CalibrationStats, CompressionCalibration, CompressionOutcome
 
 # CCR
 from .ccr.compression_store import CompressionStore
@@ -40,10 +40,12 @@ from .compressors import (
     ContentRouter,
     JsonCanonicalizer,
     JsonCanonicalizeResult,
-    LogCompressor,
-    LosslessResult,
     LLMSummarizer,
     LLMSummaryResult,
+    LogCompressor,
+    LosslessResult,
+    MLTextCompressor,
+    SearchCompressor,
     SemanticDedup,
     SemanticDedupResult,
     SeqNormalizeResult,
@@ -51,10 +53,10 @@ from .compressors import (
     SmartCrusher,
     SmartCrusherConfig,
     TextCompressor,
-    ToolSchemaCompressor,
-    ToolSchemaCompressResult,
     ToolSchemaCanonicalizer,
     ToolSchemaCanonicalizeResult,
+    ToolSchemaCompressor,
+    ToolSchemaCompressResult,
     WhitespaceCanonicalizer,
     compact_lossless,
     compute_optimal_k,
@@ -73,6 +75,7 @@ from .runtime.pipeline import TransformPipeline, TransformResult, create_default
 
 __all__ = [
     "CCRToolInjector",
+    "CalibrationStats",
     "CliCompressResult",
     "CodeCompressor",
     "CompressConfig",
@@ -80,12 +83,16 @@ __all__ = [
     "CompressOutput",
     "CompressResult",
     "CompressionCache",
+    "CompressionCalibration",
+    "CompressionOutcome",
     "CompressionStore",
     "ContentDetector",
     "ContentRouter",
     "DedupBlock",
     "JsonCanonicalizeResult",
     "JsonCanonicalizer",
+    "LLMSummarizer",
+    "LLMSummaryResult",
     "LegroomProxy",
     "LogCompressor",
     "LosslessResult",
@@ -111,9 +118,11 @@ __all__ = [
     "TextCompressor",
     "ToolSchemaCanonicalizeResult",
     "ToolSchemaCanonicalizer",
-    "WhitespaceCanonicalizer",
+    "ToolSchemaCompressResult",
+    "ToolSchemaCompressor",
     "TransformPipeline",
     "TransformResult",
+    "WhitespaceCanonicalizer",
     "__version__",
     "classify_reads",
     "compact_lossless",
