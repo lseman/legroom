@@ -1,0 +1,20 @@
+{
+  "after_lazy_structural_index": {
+    "messages_per_side": 1501,
+    "score": 0.000999000999000999,
+    "seconds": 0.006458402000134811
+  },
+  "before_lazy_structural_index": {
+    "messages_per_side": 1501,
+    "score": 0.000999000999000999,
+    "seconds": 0.7204203139990568
+  },
+  "differential_validation": {
+    "cases": 500,
+    "scores_identical": true,
+    "seed": 731
+  },
+  "reproduction_command": "python benchmarks/benchmark_invariant_grading.py",
+  "scope": "local failed-baseline invariant grading, excluding compression and model inference",
+  "timing_note": "One local measurement per implementation; not an inference or general throughput claim."
+}

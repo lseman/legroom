@@ -479,6 +479,7 @@ def _worker_stale_read_request(method="compress", store_id=None, shadow=False):
         {"role": "assistant", "tool_calls": [{"id": "edit", "type": "function", "function": {
             "name": "Edit", "arguments": json.dumps({"file_path": "ledger.py"}),
         }}]},
+        {"role": "tool", "tool_call_id": "edit", "content": "Edit completed."},
         {"role": "user", "content": "Review the edit."},
     ]
     request = {"id": "compressed", "method": method, "messages": messages, "config": {
@@ -548,3 +549,25 @@ def test_shadow_evaluation_does_not_evict_live_retrieval_evidence():
     assert "ccr_hashes" not in response["stats"]["metadata"]
     assert store.retrieve(key) == "live original"
     assert state.cache.size == 0
+
+
+@pytest.mark.parametrize('disabled', [None, 'Compression', [3], [''], ['   '], {}])
+def test_rejected_config_does_not_reset_calibration_or_clear_cache(disabled, monkeypatch):
+    from types import SimpleNamespace
+
+    from legroom.integration.calibration import CalibrationController
+
+    controller = CalibrationController()
+    cleared = []
+    state = SimpleNamespace(calibration=controller, cache=SimpleNamespace(clear=lambda: cleared.append(True)))
+    monkeypatch.setattr(sdk_worker, '_state', state)
+    with pytest.raises(ValueError, match='disabled_phases'):
+        sdk_worker._build_compression_config({
+            'calibration': {'min_samples': 2}, 'disabled_phases': disabled,
+        })
+    assert state.calibration is controller
+    assert cleared == []
+    cfg = sdk_worker._build_compression_config({'calibration': {'min_samples': 2}, 'disabled_phases': ['Compression']})
+    assert state.calibration is not controller
+    assert cfg.disabled_phases == ('Compression',)
+    assert cleared == [True]

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 _CCR_PATTERNS = [
     # Pattern 1: [N items compressed. hash=abc123]
-    re.compile(r"\[(?:\d+) items? compressed\. hash=([a-f0-9]+)\]"),
+    re.compile(r"\[(?:\d+) items? compressed\. hash=([a-f0-9]{1,64})\]"),
     # Pattern 2: <<ccr:abc123>>
-    re.compile(r"<<ccr:([a-f0-9]+)>>"),
+    re.compile(r"<<ccr:([a-f0-9]{1,64})>>"),
     # Pattern 3: read-lifecycle marker
-    re.compile(r"Retrieve original: hash=([a-f0-9]+)"),
+    re.compile(r"Retrieve original: hash=([a-f0-9]{1,64})(?!\w)"),
 ]
 
 
@@ -23,6 +24,30 @@ def parse_markers(text: str) -> list[str]:
     )
     return list(dict.fromkeys(hash_key for _, hash_key in matches))
 
+
+
+def parse_retrieval_arguments(raw: Any) -> str | None:
+    """Accept bounded, unambiguous JSON containing a marker-compatible key."""
+    if not isinstance(raw, str) or len(raw) > 4096:
+        return None
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate retrieval argument key")
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"nonstandard JSON constant: {value}")
+
+    try:
+        args = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    key = args.get("hash") if isinstance(args, dict) else None
+    return key if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{1,64}", key) else None
 
 
 def resolve_marker(

@@ -1,0 +1,57 @@
+{
+  "evidence": "actual local ONNX inference and independent pooling reference; no downstream answer-quality claim",
+  "model_repository": "Xenova/all-MiniLM-L6-v2",
+  "model_revision": "751bff37182d3f1213fa05d7196b954e230abad9",
+  "model": {
+    "sha256": "759c3cd2b7fe7e93933ad23c4c9181b7396442a2ed746ec7c1d46192c469c46e",
+    "bytes": 90387606
+  },
+  "tokenizer": {
+    "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+    "bytes": 711661
+  },
+  "source": {
+    "sha256": "63c8e1e599379806356d58f4dd85cb75e1c03510f42659c8f4bcaba59d3823c8",
+    "bytes": 28083
+  },
+  "script": {
+    "sha256": "ee97f394dbe876b5284694a0bc3c5ccaf1709148e33fd6002dab6d7f944ecafd",
+    "bytes": 5722
+  },
+  "python": "3.14.8",
+  "dependency_versions": {
+    "numpy": "2.5.2",
+    "onnxruntime": "1.31.1",
+    "tokenizers": "0.23.3"
+  },
+  "providers": [
+    "CPUExecutionProvider"
+  ],
+  "reference_text_sha256": "1049eabd1e0c632a78adb7f9edb3caa51bcb5048f8bfc43e9142e319be06140b",
+  "input_names": [
+    "input_ids",
+    "attention_mask",
+    "token_type_ids"
+  ],
+  "embedding_dimensions": 384,
+  "reference_cases": 3,
+  "maximum_reference_error": 2.7755575615628914e-17,
+  "maximum_single_batch_error": 0.0,
+  "maximum_cls_difference": 0.7543960679716822,
+  "dedup_count": 1,
+  "tokens_saved": 51,
+  "contrastive_cases": [
+    {
+      "case": "negation",
+      "cosine_similarity": 0.9763902372158446,
+      "dedup_count": 0,
+      "source_preserved": true
+    },
+    {
+      "case": "identifier",
+      "cosine_similarity": 0.9904125021044148,
+      "dedup_count": 0,
+      "source_preserved": true
+    }
+  ]
+}

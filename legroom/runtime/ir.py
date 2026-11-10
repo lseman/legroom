@@ -7,6 +7,7 @@ Legroom does not understand yet.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -87,7 +88,10 @@ class Message:
 
     def to_mapping(self) -> dict[str, Any]:
         result = deepcopy(dict(self.raw))
-        result["role"] = self.role
+        # Preserve the provider's original field shape unless the typed role
+        # was explicitly changed. Native Responses items often have no role.
+        if self.role != str(self.raw.get("role", "")):
+            result["role"] = self.role
         if self.content_shape == "missing":
             result.pop("content", None)
         elif self.content_shape == "string":
@@ -129,6 +133,40 @@ class Conversation:
         return [message.to_mapping() for message in self.messages]
 
 
+_EXPLICIT_USER_CONSTRAINT = re.compile(
+    r"\b(?:must|never|do\s+not|should\s+not|don['\u2019]t|shouldn['\u2019]t|only\s+if|use\s+only|only\s+use)\b",
+    re.IGNORECASE,
+)
+
+
+def _contains_user_constraint(content: str) -> bool:
+    if len(content) <= 8192 or not content.isascii():
+        return _EXPLICIT_USER_CONSTRAINT.search(content) is not None
+    if _EXPLICIT_USER_CONSTRAINT.search(content, 0, 8192) is not None:
+        return True
+    # ASCII lowercasing preserves offsets. Every regex alternative begins with
+    # one of these cues; earlier text cannot contain a complete match. Non-ASCII
+    # text keeps regex semantics, including Unicode case-insensitive matching.
+    lowered = content.lower()
+    start = len(content)
+    for cue in ("must", "never", "do", "should", "only", "use"):
+        position = lowered.find(cue)
+        if position >= 0:
+            start = min(start, position)
+    return start < len(content) and _EXPLICIT_USER_CONSTRAINT.search(content, start) is not None
+
+
+def _has_user_constraint(value: Mapping[str, Any]) -> bool:
+    content = value.get("content")
+    if isinstance(content, str):
+        return _contains_user_constraint(content)
+    if isinstance(content, list):
+        return any(isinstance(block, dict) and block.get("type") in ("text", "input_text")
+                   and isinstance(block.get("text"), str)
+                   and _contains_user_constraint(block["text"]) for block in content)
+    return False
+
+
 def _classify_message(
     role: str, value: Mapping[str, Any]
 ) -> tuple[Provenance, CompressionRisk]:
@@ -137,7 +175,7 @@ def _classify_message(
     if role == "tool" or value.get("type") == "function_call_output":
         return Provenance.TOOL, CompressionRisk.REVERSIBLE
     if role == "user":
-        return Provenance.USER, CompressionRisk.HIGH
+        return Provenance.USER, CompressionRisk.EXACT if _has_user_constraint(value) else CompressionRisk.HIGH
     if role == "assistant":
         if value.get("tool_calls") or value.get("function_call"):
             return Provenance.MODEL, CompressionRisk.EXACT

@@ -24,19 +24,31 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from ..ccr.compression_store import CompressionStore
+from ..ccr.tool_injection import CCRToolInjector
 from ..runtime.compress import compress
 from ..runtime.config import CompressConfig, CompressResult
-from .tokenizer import count_tokens_messages
+from ..runtime.risk_policy import RiskPolicy
+from .tokenizer import _detect_protocol, count_tokens_messages
 
 logger = logging.getLogger(__name__)
 
 # Context window sizes by model family (in tokens).
 # Used as the default target when no explicit budget is given.
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-    # OpenAI
+    # OpenAI API model pages verified 2026-11-10; source links in README.
+    "gpt-6-astra": 1_050_000,
+    "gpt-6.1-sol": 1_050_000,
+    "gpt-6.1-terra": 1_050_000,
+    "gpt-6-luna": 1_050_000,
+    "gpt-5": 400_000,
+    "gpt-5-2025-08-07": 400_000,
+    "gpt-4.1": 1_047_576,
+    "gpt-4.1-2025-04-14": 1_047_576,
     "gpt-4o": 128_000,
     "gpt-4o-mini": 128_000,
     "gpt-4-turbo": 128_000,
@@ -76,6 +88,22 @@ class BudgetResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _policy_budget_constraints(
+    messages: list[dict[str, Any]], model: str, budget: int, *, risk_policy_enabled: bool,
+) -> dict[str, Any]:
+    """Measure policy protection only; other retention costs are additional."""
+    protected = RiskPolicy().assess_mappings(messages).protected_indices if risk_policy_enabled else ()
+    tokens = count_tokens_messages(
+        [messages[index] for index in protected], model, protocol=_detect_protocol(messages),
+    )
+    return {
+        "policy_protected_message_indices": list(protected),
+        "policy_protected_message_tokens": tokens,
+        "policy_protected_messages_exceed_budget": tokens > budget,
+        "remaining_budget_after_policy_protection": max(0, budget - tokens),
+    }
+
+
 class BudgetCompressor:
     """Budget-aware compression that adjusts aggressiveness to hit a token target.
 
@@ -99,10 +127,11 @@ class BudgetCompressor:
         min_budget: int = 1_000,
         max_iterations: int = MAX_BUDGET_ITERATIONS,
     ) -> None:
-        if target_budget is not None and target_budget <= 0:
-            raise ValueError("target_budget must be positive")
-        if min_budget <= 0 or max_iterations <= 0:
-            raise ValueError("min_budget and max_iterations must be positive")
+        for name, value in (("target_budget", target_budget), ("min_budget", min_budget), ("max_iterations", max_iterations)):
+            if name == "target_budget" and value is None:
+                continue
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         self.target_budget = target_budget
         self.min_budget = min_budget
         self.max_iterations = max_iterations
@@ -132,17 +161,38 @@ class BudgetCompressor:
         Runs the pipeline iteratively, adjusting compression
         aggressiveness when the budget is not met.
         """
-        tokens_before = count_tokens_messages(messages, model)
-        budget = self._resolve_budget(model, tokens_before)
-
         # Copy before applying overrides: neither a retry nor compress() may
         # mutate the caller's configuration. Keep model paths and future fields.
         base_config = replace(config) if config is not None else CompressConfig()
         for key, value in kwargs.items():
-            if hasattr(base_config, key):
+            if key in CompressConfig.__dataclass_fields__:
                 setattr(base_config, key, value)
-        pipeline_kwargs = {k: v for k, v in kwargs.items() if not hasattr(base_config, k)}
+        pipeline_kwargs = {k: v for k, v in kwargs.items() if k not in CompressConfig.__dataclass_fields__}
 
+        for name in ("text_keep_ratio", "retention_threshold", "size_bias"):
+            value = getattr(base_config, name)
+            try:
+                finite = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ValueError(f"{name} must be a finite number")
+            if name == "size_bias":
+                if value <= 0:
+                    raise ValueError("size_bias must be positive")
+            elif not 0 <= value <= 1:
+                raise ValueError(f"{name} must be between 0 and 1")
+
+        tokens_before = count_tokens_messages(messages, model)
+        budget = self._resolve_budget(model, tokens_before)
+
+        budget_constraints = _policy_budget_constraints(
+            messages, model, budget, risk_policy_enabled=base_config.risk_policy_enabled,
+        )
+        policy_protected = budget_constraints["policy_protected_message_indices"]
+
+        live_store = pipeline_kwargs.get("compression_store")
+        best_store: CompressionStore | None = None
         best = CompressResult(messages, tokens_before, tokens_before, 0, [])
         attempts: list[dict[str, Any]] = []
         selected_aggressiveness = 0.0
@@ -177,7 +227,11 @@ class BudgetCompressor:
                 )
             # Every candidate starts from original evidence. Recompressing a
             # summary compounds loss and can rewrite retrieval/dedup pointers.
-            candidate = compress(messages, model=model, config=adjusted, **pipeline_kwargs)
+            candidate_kwargs = dict(pipeline_kwargs)
+            staged_store = live_store.fork() if isinstance(live_store, CompressionStore) else None
+            if staged_store is not None:
+                candidate_kwargs["compression_store"] = staged_store
+            candidate = compress(messages, model=model, config=adjusted, **candidate_kwargs)
             attempts.append({
                 "iteration": iteration,
                 "aggressiveness": aggressiveness,
@@ -187,11 +241,27 @@ class BudgetCompressor:
             })
             if candidate.tokens_after <= best.tokens_after:
                 best = candidate
+                best_store = staged_store
                 selected_aggressiveness = aggressiveness
             if best.tokens_after <= budget:
                 break
+            # No aggressiveness setting can rewrite policy-protected messages.
+            # Keep the first validated pass (and its diagnostics), then avoid
+            # repeating the same immutable conversation under tighter settings.
+            if policy_protected and len(policy_protected) == len(messages):
+                break
 
+        publication_warning: str | None = None
+        if isinstance(live_store, CompressionStore) and best_store is not None:
+            existing_references = CCRToolInjector().scan_for_markers(best.messages, store=live_store)
+            references = tuple(dict.fromkeys([*best.metadata.get("ccr_hashes", ()), *existing_references]))
+            if references and not live_store.publish(best_store, references):
+                best = CompressResult(messages, tokens_before, tokens_before, 0, [])
+                selected_aggressiveness = 0.0
+                publication_warning = "Budget candidate discarded: retrieval references could not be published."
         warnings = list(best.warnings)
+        if publication_warning:
+            warnings.append(publication_warning)
         if best.tokens_after > budget:
             warnings.append(
                 f"Token budget unmet: {best.tokens_after} tokens remain for a {budget}-token "
@@ -211,6 +281,13 @@ class BudgetCompressor:
                 "iterations": len(attempts),
                 "aggressiveness": selected_aggressiveness,
                 "budget_attempts": attempts,
+                "budget_constraints": budget_constraints,
+                "budget_stop_reason": (
+                    "retrieval_publication_failed" if publication_warning else
+                    "budget_met" if best.tokens_after <= budget else
+                    "all_messages_policy_protected" if policy_protected and len(policy_protected) == len(messages) else
+                    "iteration_limit"
+                ),
             },
         )
 

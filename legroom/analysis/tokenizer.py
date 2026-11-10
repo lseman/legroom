@@ -13,14 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import OrderedDict
+from functools import lru_cache
 from threading import RLock
 from typing import Any, Literal
 
 import tiktoken
 
-# Use MD5 instead of SHA256 for cache keys — fast enough for token
-# counting (collision risk is negligible for this use case) and ~2x faster.
-_hash_func = hashlib.md5
+# Full digests keep count-cache identities independent of short hash prefixes.
+_hash_func = hashlib.sha256
 
 _MODEL_TO_ENCODING: dict[str, str] = {
     "gpt-4o": "o200k_base",
@@ -90,12 +90,8 @@ _MODEL_TO_ENCODING: dict[str, str] = {
     "nova-pro": "cl100k_base",
 }
 
-# Pre-loaded encodings to avoid repeated registry lookups.
-_MODEL_TO_ENCODING_OBJ: dict[str, tiktoken.Encoding] = {}
-
-
 class _TokenCache:
-    """LRU cache for token counts keyed by (model, text hash).
+    """LRU cache for token counts keyed by (encoding identity, text hash).
 
     Uses OrderedDict for O(1) removal (vs O(n) with a list) since
     in a real conversation the cache sees many unique texts and
@@ -104,6 +100,8 @@ class _TokenCache:
     """
 
     def __init__(self, maxsize: int = 2048) -> None:
+        if not isinstance(maxsize, int) or isinstance(maxsize, bool) or maxsize < 0:
+            raise ValueError("cache capacity must be a nonnegative integer")
         self._cache: OrderedDict[str, int] = OrderedDict()
         self._maxsize = maxsize
         self._hits = 0
@@ -121,12 +119,13 @@ class _TokenCache:
 
     def put(self, key: str, value: int) -> None:
         with self._lock:
+            if not self._maxsize:
+                return
             if key in self._cache:
                 self._cache.move_to_end(key)
-            else:
-                if len(self._cache) >= self._maxsize:
-                    self._cache.popitem(last=False)
-                self._cache[key] = value
+            elif len(self._cache) >= self._maxsize:
+                self._cache.popitem(last=False)
+            self._cache[key] = value
 
     @property
     def hits(self) -> int:
@@ -152,27 +151,26 @@ class _TokenCache:
 token_cache = _TokenCache()
 
 
+@lru_cache(maxsize=128)
 def get_encoding(model: str) -> tiktoken.Encoding:
-    """Get the encoding for a model."""
-    if model in _MODEL_TO_ENCODING_OBJ:
-        return _MODEL_TO_ENCODING_OBJ[model]
+    """Resolve a model's encoding with bounded, thread-safe alias retention."""
     try:
         enc = tiktoken.encoding_for_model(model)
     except KeyError:
         encoding_name = _MODEL_TO_ENCODING.get(model, "cl100k_base")
         enc = tiktoken.get_encoding(encoding_name)
-    _MODEL_TO_ENCODING_OBJ[model] = enc
     return enc
 
 
 def count_tokens(text: str, model: str = "gpt-4o") -> int:
     """Count tokens in text with LRU caching.
 
-    Cached by (model, md5(text)) so the same text+model pair
+    Cached by (encoding identity, SHA-256(text)) so the same text+model pair
     avoids re-encoding on repeated calls. Uses tiktoken for accurate
     counting instead of the rough ``len(text) // 4`` heuristic.
     Non-string content (e.g. Anthropic content blocks) returns 0;
-    use ``count_tokens_messages`` which handles list content.
+    use ``count_tokens_messages`` which handles list content. Reserved-token
+    spellings in source text are counted as ordinary text, not control tokens.
 
     Fast paths:
       - Empty/None text → 0 (no hashing overhead)
@@ -183,13 +181,13 @@ def count_tokens(text: str, model: str = "gpt-4o") -> int:
         return 0
     # Short text: hashing + cache overhead exceeds encode cost.
     if len(text) < 50:
-        return len(get_encoding(model).encode(text))
-    key = f"{model}:{_hash_func(text.encode()).hexdigest()[:16]}"
+        return len(get_encoding(model).encode(text, disallowed_special=()))
+    encoding = get_encoding(model)
+    key = f"{encoding.name}:{_hash_func(text.encode()).hexdigest()}"
     cached = token_cache.get(key)
     if cached is not None:
         return cached
-    encoding = get_encoding(model)
-    result = len(encoding.encode(text))
+    result = len(encoding.encode(text, disallowed_special=()))
     token_cache.put(key, result)
     return result
 
@@ -198,7 +196,9 @@ TokenProtocol = Literal["auto", "openai_chat", "openai_responses", "content_only
 
 
 def _detect_protocol(messages: list[dict[str, Any]]) -> TokenProtocol:
-    if any(message.get("type") == "message" for message in messages):
+    if any(isinstance(message.get("type"), str)
+           and (message.get("type") == "message" or "role" not in message)
+           for message in messages):
         return "openai_responses"
     return "openai_chat"
 
@@ -220,6 +220,12 @@ def count_tokens_messages(
     total = 3 if framing_per_message and messages else 0
     for msg in messages:
         total += framing_per_message
+        if (resolved_protocol == "openai_responses" and isinstance(msg.get("type"), str)
+                and msg["type"] != "message"):
+            # Native Responses items carry arguments/output/encrypted reasoning
+            # outside content. Count every field once, including future items.
+            total += count_tokens(json.dumps(msg, sort_keys=True, separators=(",", ":")), model)
+            continue
         role = msg.get("role")
         if isinstance(role, str) and resolved_protocol != "content_only":
             total += count_tokens(role, model)

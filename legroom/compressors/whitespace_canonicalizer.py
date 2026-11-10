@@ -1,34 +1,9 @@
-"""Whitespace and Unicode canonicalization for llama.cpp KV cache alignment.
+"""Explicitly lossy whitespace/Unicode formatting utility.
 
-llama.cpp's KV cache matches tokenized prefixes byte-for-byte. Invisible
-whitespace differences — tabs vs spaces, non-breaking spaces, Unicode
-normalization forms (NFC vs NFD), trailing whitespace — produce different
-token sequences and bust the KV cache even though the semantic content is
-identical.
-
-This module canonicalizes whitespace and Unicode at the character level
-before tokenization, ensuring that semantically identical text produces
-identical token sequences.
-
-    "  \t  " vs "    "  →  different tokens, same meaning
-    "Café" (NFC) vs "Café" (NFD)  →  different tokens
-    "\u00a0" (NBSP) vs " "  →  different tokens
-
-**Impact:** Free alignment gains — these patterns are extremely common in
-agent outputs (JSON pretty-printing, tool outputs, code diffs) and cause
-100% KV cache misses despite being semantically identical.
-
-Usage::
-
-    from legroom.compressors.whitespace_canonicalizer import (
-        WhitespaceCanonicalizer,
-    )
-
-    canonicalizer = WhitespaceCanonicalizer()
-    result = canonicalizer.normalize(text, backend="llama_cpp")
-
-The canonicalization is **lossless** — the original whitespace can be
-recovered by the CCR store when needed for exact editing.
+Whitespace, indentation, and Unicode normalization can change literal values,
+paths, code, and evidence. The default returns the source unchanged. Formatting
+requires ``allow_lossy=True`` and is not part of the compression pipeline.
+This utility does not store originals or provide a CCR restoration mechanism.
 """
 
 from __future__ import annotations
@@ -72,17 +47,10 @@ class WhitespaceCanonicalizeResult:
 
 
 class WhitespaceCanonicalizer:
-    """Canonicalizes whitespace and Unicode for KV cache alignment.
+    """Format display text only when the caller explicitly accepts loss.
 
-    Applies these transformations in order:
-    1. Unicode normalization (NFC) — ensures consistent Unicode representation
-    2. Non-standard space → regular space — NBSP, thin space, etc.
-    3. Tab → space — tabs tokenize differently than spaces
-    4. Multiple spaces → single space — reduces token count
-    5. Trailing whitespace removal — trailing spaces cause cache misses
-    6. Indent canonicalization — 4+ spaces → consistent indentation
-
-    All transformations are reversible via CCR when exact content is needed.
+    The opt-in path normalizes Unicode/spaces/tabs, collapses repeated spaces,
+    and strips trailing whitespace. These changes are not reversible here.
     """
 
     def normalize(
@@ -91,23 +59,16 @@ class WhitespaceCanonicalizer:
         *,
         backend: str = "openai",
         protected_indices: set[int] | None = None,
+        allow_lossy: bool = False,
     ) -> WhitespaceCanonicalizeResult:
-        """Canonicalize whitespace and Unicode in text.
+        """Preserve source text unless lossy display formatting is requested.
 
-        For ``backend="llama_cpp"``, whitespace and Unicode patterns are
-        normalized. For other backends, returns text unchanged.
-
-        Args:
-            text: The text to canonicalize.
-            backend: Target backend — only ``"llama_cpp"`` triggers
-                canonicalization.
-            protected_indices: Not used for text canonicalization
-                (reserved for message-level protection).
-
-        Returns:
-            WhitespaceCanonicalizeResult with canonicalized text and stats.
+        ``protected_indices`` remains accepted for compatibility; callers own
+        message-level protection. No original-text storage is performed.
         """
-        if backend != "llama_cpp":
+        if not isinstance(allow_lossy, bool):
+            raise ValueError("allow_lossy must be boolean")
+        if backend != "llama_cpp" or not allow_lossy:
             return WhitespaceCanonicalizeResult(text=text)
 
         original = text
@@ -194,8 +155,8 @@ class WhitespaceCanonicalizer:
 
         Whitespace canonicalization is important because:
         - Multiple spaces tokenize to different token sequences
-        - They rarely affect semantic meaning
-        - They cause 100% KV cache misses
+        - They may carry literal meaning
+        - They change tokenization
         """
         count = 0
         matches = _MULTI_SPACES.findall(text)
@@ -207,8 +168,8 @@ class WhitespaceCanonicalizer:
 
         Trailing whitespace is invisible but affects tokenization:
         - "hello " and "hello" tokenize to different sequences
-        - It rarely affects semantic meaning
-        - It causes KV cache misses on every line
+        - It may carry literal meaning
+        - It changes tokenization
         """
         count = 0
         matches = _TRAILING_WHITESPACE.findall(text)

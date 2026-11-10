@@ -126,7 +126,7 @@ def test_evidence_rejects_unknown_numeric_claims():
         QualityEvidence("unknown", 1.0, True, {})
 
 
-def test_composite_evaluator_keeps_strongest_evidence_kind():
+def test_composite_evaluator_uses_weakest_aggregate_evidence_kind():
     evaluator = CompositeTaskEvaluator(
         (
             ExpectedTermsEvaluator(),
@@ -138,12 +138,14 @@ def test_composite_evaluator_keeps_strongest_evidence_kind():
         )
     )
     result = evaluator.evaluate(
-        Fixture("trace", "", [{"role": "user", "content": "needle"}], ("needle",)),
-        [{"role": "user", "content": "needle"}],
+        Fixture("trace", "", [{"role": "assistant", "content": "needle"}], ("needle",)),
+        [{"role": "assistant", "content": "needle"}],
     )
     assert result.score == 0.8
     assert not result.passed
-    assert result.evidence_kind == "task_verified"
+    assert result.evidence_kind == "heuristic"
+    assert [entry["kind"] for entry in result.details["evaluations"]] == ["heuristic", "task_verified"]
+    assert result.details["evaluations"][1]["score"] == 0.8
 
 
 def test_contains_check_requires_relationship_in_one_scoped_payload():
@@ -189,7 +191,7 @@ def test_invariants_require_structural_fields_on_same_message():
 
 
 def test_suite_isolates_mutating_strategies_and_repeat_trials():
-    messages = [{"role": "user", "content": "original"}]
+    messages = [{"role": "assistant", "content": "original"}]
     fixture = Fixture("isolation", "", messages, ("original",))
     calls = []
 
@@ -297,3 +299,432 @@ def test_manifest_expected_from_uses_original_fixture_messages(tmp_path):
         path.write_text(json.dumps(manifest))
         with pytest.raises(ValueError):
             EvaluationSuite.load(path)
+
+
+def test_every_trial_is_graded_and_early_failure_is_retained():
+    fixture = Fixture("flaky", "", [{"role": "assistant", "content": "required evidence"}], ("required",))
+    calls = 0
+
+    def strategy(messages, model):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            messages[0]["content"] = "missing"
+        return messages
+
+    point, = EvaluationSuite("trials", (fixture,), strategies={"flaky": strategy}).run(
+        model="gpt-4o", repeat=3,
+    ).points
+    assert point.task_success_score == pytest.approx(2 / 3)
+    assert not point.task_passed
+    assert point.invariant_score < 1
+    assert point.output_variants == 2
+    assert len(point.trials) == 3
+    assert point.trials[0].output_sha256 != point.trials[1].output_sha256
+    assert point.trials[1].output_sha256 == point.trials[2].output_sha256
+    assert point.tokens_after == max(trial.tokens_after for trial in point.trials)
+
+
+def test_grader_runs_on_identical_trials_without_mutating_source():
+    fixture = Fixture("stable", "", [{"role": "user", "content": "required evidence"}], ())
+    calls = 0
+
+    def grade(source, output):
+        nonlocal calls
+        calls += 1
+        assert source.messages == fixture.messages
+        assert output == fixture.messages
+        source.messages.clear()
+        output.clear()
+        return TaskEvaluation(float(calls > 1), calls > 1, {"call": calls},
+                              "heuristic" if calls == 1 else "task_verified")
+
+    point, = EvaluationSuite(
+        "trials", (fixture,), evaluator=CallableTaskEvaluator(grade),
+        strategies={"identity": lambda messages, model: messages},
+    ).run(model="gpt-4o", repeat=2).points
+    assert calls == 2
+    assert fixture.messages == [{"role": "user", "content": "required evidence"}]
+    assert point.task_success_score == 0.5
+    assert not point.task_passed
+    assert point.quality_evidence == "heuristic"
+    assert point.invariant_score == 1
+    assert point.output_variants == 1
+    assert [trial.task_details for trial in point.trials] == [{"call": 1}, {"call": 2}]
+
+
+@pytest.mark.parametrize("degraded", ["invariants", "pass_rate"])
+def test_frontier_preserves_more_reliable_strategy(degraded):
+    from dataclasses import replace
+
+    from legroom.analysis.evaluation import EvaluationPoint, EvaluationReport
+
+    safe = EvaluationPoint(
+        "task", "safe", 100, 80, 0.2, 1.0, 1.0, 100,
+        1.0, 0.9, True, "task_verified", {},
+    )
+    risky = replace(
+        safe, strategy="risky", tokens_after=50, compression_ratio=0.5,
+        invariant_score=0.5 if degraded == "invariants" else 1.0,
+        task_passed=degraded != "pass_rate",
+    )
+    report = EvaluationReport(2, "reliability", "gpt-4o", (safe, risky))
+    summaries = {summary.strategy: summary for summary in report.strategies}
+    assert summaries["safe"].pareto_optimal
+    assert summaries["risky"].pareto_optimal
+    assert summaries["safe"].task_pass_fraction == 1.0
+    assert summaries["risky"].task_pass_fraction == (0.0 if degraded == "pass_rate" else 1.0)
+    assert "Tasks passed" in format_markdown(report)
+    assert "Passed | Trials | Variants" in format_markdown(report)
+
+    # Once reliability also matches, the smaller output really dominates.
+    reliable = replace(risky, invariant_score=1.0, task_passed=True)
+    matched = EvaluationReport(2, "reliability", "gpt-4o", (safe, reliable))
+    assert not next(summary for summary in matched.strategies if summary.strategy == "safe").pareto_optimal
+
+
+def test_composite_graders_cannot_mutate_each_others_message_evidence():
+    fixture = Fixture('isolated', '', [{'role': 'assistant', 'content': 'original required evidence'}], ('required',))
+    output = [{'role': 'user', 'content': 'required evidence'}]
+
+    def mutating_grade(source, candidate):
+        source.messages.clear()
+        candidate[0]['content'] = 'corrupted'
+        return TaskEvaluation(1.0, True, {'executed': True})
+
+    def observing_grade(source, candidate):
+        assert source.messages == fixture.messages
+        assert candidate == output
+        return TaskEvaluation(1.0, True, {'isolated': True})
+
+    composite = CompositeTaskEvaluator((
+        CallableTaskEvaluator(mutating_grade), ExpectedTermsEvaluator(), CallableTaskEvaluator(observing_grade),
+    ))
+    result = composite.evaluate(fixture, output)
+    assert result.passed
+    assert result.score == 1.0
+    assert output == [{'role': 'user', 'content': 'required evidence'}]
+    assert fixture.messages == [{'role': 'assistant', 'content': 'original required evidence'}]
+    assert len(result.details['evaluations']) == 3
+
+
+def test_versioned_native_block_trace_detects_lost_cross_block_constraint():
+    manifest = Path(__file__).parents[1] / 'benchmarks' / 'suite-v1.json'
+    suite = EvaluationSuite.load(manifest)
+    native = next(fixture for fixture in suite.fixtures if fixture.name == 'native_text_blocks')
+    focused = EvaluationSuite('native-blocks', (native,), strategies=suite.strategies)
+    report = focused.run(model='gpt-4o', repeat=1, strategy_names=('legroom', 'legroom_no_query_awareness'))
+    protected, unconditioned = report.points
+    assert protected.task_passed
+    assert protected.invariant_score == 1
+    assert protected.tokens_after < protected.tokens_before
+    assert not unconditioned.task_passed
+    assert unconditioned.tokens_after < protected.tokens_after
+
+
+def test_native_output_invariants_allow_text_compression_but_require_payload_shape():
+    from legroom.analysis.evaluation import _invariant_score
+
+    original = [{'type': 'function_call_output', 'call_id': 'lookup_1', 'output': 'long source'},
+                {'role': 'user', 'content': 'request'}]
+    compact = [{**original[0], 'output': 'short'}, original[1]]
+    assert _invariant_score(original, compact) == 1
+    missing = [{key: value for key, value in original[0].items() if key != 'output'}, original[1]]
+    assert _invariant_score(original, missing) < 1
+    structured = [{**original[0], 'output': {'opaque': True}}, original[1]]
+    assert _invariant_score(structured, compact) < 1
+
+
+@pytest.mark.parametrize('options', [
+    {'repeat': True}, {'repeat': 1.5}, {'repeat': float('nan')}, {'repeat': 0},
+    {'strategy_names': []}, {'strategy_names': ['identity', 'identity']},
+    {'strategy_names': 'identity'}, {'strategy_names': [None]}, {'strategy_names': [[]]},
+])
+def test_invalid_run_options_fail_before_provenance_or_execution(monkeypatch, options):
+    import legroom.analysis.evaluation as module
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('invalid run options must fail before evaluation work')
+
+    monkeypatch.setattr(module, 'evaluation_provenance', unexpected)
+    suite = EvaluationSuite('invalid-options', (Fixture('trace', '', [], ()),))
+    with pytest.raises(ValueError):
+        suite.run(model='gpt-4o', **options)
+
+
+@pytest.mark.parametrize('content', [
+    'What checksum belongs to batch_719?',
+    [{'type': 'text', 'text': 'What checksum belongs to batch_719?'}],
+    [{'type': 'input_text', 'text': 'What checksum belongs to batch_719?'}],
+])
+def test_keyword_retention_cannot_be_satisfied_by_current_query_echo(content):
+    current = {'role': 'user', 'content': content}
+    evidence = {'role': 'tool', 'tool_call_id': 'lookup', 'content': 'batch_719 checksum digest_4401'}
+    fixture = Fixture('query-echo', '', [evidence, current], ('batch_719',))
+    assert not ExpectedTermsEvaluator().evaluate(fixture, [current]).passed
+    assert ExpectedTermsEvaluator().evaluate(fixture, [evidence, current]).passed
+
+
+def test_keyword_retention_keeps_prior_user_constraints_and_current_tool_results():
+    prior = {'role': 'user', 'content': 'Keep exact constraint KEY_73.'}
+    current = {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': 'lookup', 'content': 'Observed digest_4401.'},
+        {'type': 'text', 'text': 'What are KEY_73 and digest_4401?'},
+    ]}
+    fixture = Fixture('mixed-query', '', [prior, current], ('KEY_73', 'digest_4401'))
+    assert ExpectedTermsEvaluator().evaluate(fixture, [prior, current]).passed
+    assert not ExpectedTermsEvaluator().evaluate(fixture, [current]).passed
+
+
+@pytest.mark.parametrize('term,source,passed', [
+    ('ord_7', 'ord_73', False), ('7', '73', False),
+    ('ord_7', 'prefix_ord_7_suffix', False), ('ERROR', 'terror', False),
+    ('ord_7', 'Found (ord_7), approval pending.', True),
+    ('paginate.py', 'src/paginate.py:73', True),
+    ('STRASSE', 'Straße is the recorded label.', True),
+    ('café', 'cafe\u0301 is the recorded label.', True),
+    ('ord_7', 'ord_7é', False),
+    ('ZQK_8841', '批次079的校验和为ZQK_8841。', True),
+    ('batch_079', 'batch_079のチェックサムを保持する。', True),
+    ('079', '批次079的校验和为已知值。', True),
+    ('079', '批次0790的校验和为已知值。', False),
+    ('ZQK_8841', '校验和为ZQK_88410。', False),
+    ('ZQK_8841', '校验和为prefix_ZQK_8841_suffix。', False),
+    ('ord_7', 'Heading\nord_7\nNext row.', True),
+    ('ord_7', r'prefix\nord_7', False),
+])
+def test_keyword_retention_uses_unicode_caseless_literal_boundaries(term, source, passed):
+    original = [{'role': 'assistant', 'content': source}, {'role': 'user', 'content': 'Report the evidence.'}]
+    fixture = Fixture('literal-keywords', '', original, (term,))
+    result = ExpectedTermsEvaluator().evaluate(fixture, original)
+    assert result.passed is passed
+    assert result.details['matched_terms'] == ([term] if passed else [])
+    assert original[0]['content'] == source
+
+
+def test_duplicate_fixture_ids_are_rejected_before_trials_can_be_pooled():
+    fixtures = (Fixture('same', '', [{'role': 'assistant', 'content': 'first source'}], ()),
+                Fixture('same', '', [{'role': 'assistant', 'content': 'different source'}], ()))
+    with pytest.raises(ValueError, match='duplicate fixture name'):
+        EvaluationSuite('ambiguous', fixtures)
+
+
+@pytest.mark.parametrize('name', ['', ' ', None, 7, [], {}])
+def test_fixture_ids_must_be_nonempty_strings(name):
+    with pytest.raises(ValueError, match='fixture names'):
+        EvaluationSuite('invalid', (Fixture(name, '', [], ()),))
+
+
+def test_manifest_names_disambiguate_matching_source_basenames(tmp_path):
+    for directory in ('before', 'after'):
+        folder = tmp_path / directory
+        folder.mkdir()
+        (folder / 'trace.json').write_text(json.dumps({
+            'description': directory, 'messages': [{'role': 'assistant', 'content': directory}],
+        }))
+    manifest = tmp_path / 'suite.json'
+    definitions = [{'path': 'before/trace.json'}, {'path': 'after/trace.json'}]
+    document = {'schema_version': 2, 'name': 'named-fixtures', 'fixtures': definitions}
+    manifest.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='duplicate fixture name'):
+        EvaluationSuite.load(manifest)
+    definitions[0]['name'] = 'before_trace'
+    definitions[1]['name'] = 'after_trace'
+    manifest.write_text(json.dumps(document))
+    suite = EvaluationSuite.load(manifest)
+    report = suite.run(model='gpt-4o', repeat=1, strategy_names=('identity',))
+    assert [point.fixture for point in report.points] == ['before_trace', 'after_trace']
+    assert all(point.task_passed for point in report.points)
+
+
+def test_explicit_empty_strategy_mapping_does_not_select_default_strategies(monkeypatch):
+    import legroom.analysis.evaluation as module
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('empty strategy configuration must fail before provenance or execution')
+
+    monkeypatch.setattr(module, 'evaluation_provenance', unexpected)
+    suite = EvaluationSuite('empty', (Fixture('trace', '', [], ()),), strategies={})
+    with pytest.raises(ValueError, match='at least one'):
+        suite.run(model='gpt-4o', repeat=1)
+
+
+def test_explicit_falsey_evaluator_is_honored():
+    class FalseyEvaluator:
+        calls = 0
+
+        def __bool__(self):
+            return False
+
+        def evaluate(self, fixture, output):
+            self.calls += 1
+            return TaskEvaluation(0.25, False, {'custom': True}, 'heuristic')
+
+    evaluator = FalseyEvaluator()
+    suite = EvaluationSuite('explicit-evaluator', (Fixture('trace', '', [], ()),), evaluator=evaluator,
+                            strategies={'identity': lambda messages, model: messages})
+    point, = suite.run(model='gpt-4o', repeat=1).points
+    assert evaluator.calls == 1
+    assert point.task_success_score == 0.25
+    assert not point.task_passed
+
+
+def test_qualified_frontier_excludes_evidence_loss_despite_maximum_savings():
+    fixture = Fixture('trace', '', [
+        {'role': 'assistant', 'content': 'signal and routine background. ' * 80},
+        {'role': 'user', 'content': 'Summarize.'},
+    ], ('signal',))
+
+    def safe(messages, model):
+        return [{**messages[0], 'content': 'signal'}, messages[1]]
+
+    report = EvaluationSuite('qualified', (fixture,), strategies={
+        'identity': lambda messages, model: messages,
+        'safe': safe, 'discard': lambda messages, model: [],
+    }).run(model='gpt-4o', repeat=1)
+    summaries = {summary.strategy: summary for summary in report.strategies}
+    assert summaries['discard'].pareto_optimal
+    assert summaries['discard'].constraints_satisfied is False
+    assert summaries['discard'].qualified_pareto_optimal is False
+    assert summaries['safe'].qualified_pareto_optimal
+    assert summaries['identity'].constraints_satisfied
+    assert summaries['identity'].qualified_pareto_optimal is False
+    assert [item['strategy'] for item in report.to_dict()['qualified_quality_token_frontier']] == ['safe']
+    assert 'Qualified Pareto' in format_markdown(report)
+
+
+def test_qualified_frontier_requires_budget_adherence_and_complete_coverage():
+    from dataclasses import replace
+
+    fixtures = tuple(Fixture(name, '', [{'role': 'user', 'content': 'Exact current question.'}], ())
+                     for name in ('first', 'second'))
+    report = EvaluationSuite('coverage', fixtures, strategies={
+        'complete': lambda messages, model: messages,
+        'partial': lambda messages, model: messages,
+    }).run(model='gpt-4o', repeat=1)
+    missing = replace(report, points=tuple(point for point in report.points
+                                          if point.strategy != 'partial' or point.fixture == 'first'))
+    partial = next(summary for summary in missing.strategies if summary.strategy == 'partial')
+    assert not partial.constraints_satisfied
+    assert not partial.qualified_pareto_optimal
+    over_budget = replace(report, points=tuple(replace(point, token_budget=1, budget_met=False) for point in report.points))
+    assert all(point.task_passed and point.invariant_score == 1 for point in over_budget.points)
+    assert over_budget.to_dict()['qualified_quality_token_frontier'] == []
+    missing_for_all = replace(report, points=tuple(point for point in report.points if point.fixture == 'first'))
+    assert missing_for_all.to_dict()['qualified_quality_token_frontier'] == []
+    unknown_scope = replace(report, metadata={})
+    assert unknown_scope.to_dict()['qualified_quality_token_frontier'] == []
+
+
+@pytest.mark.parametrize('duplicate_count', [1, 2])
+def test_qualified_frontier_rejects_duplicate_fixture_rows(duplicate_count):
+    from dataclasses import replace
+
+    fixtures = tuple(Fixture(name, '', [{'role': 'user', 'content': 'Current question.'}], ())
+                     for name in ('first', 'second'))
+    report = EvaluationSuite('coverage', fixtures, strategies={
+        'identity': lambda messages, model: messages,
+    }).run(model='gpt-4o', repeat=3)
+    assert all(len(point.trials) == 3 for point in report.points)
+    assert report.strategies[0].qualified_pareto_optimal
+    duplicated = replace(report, points=(*report.points, *([report.points[0]] * duplicate_count)))
+    assert all(point.task_passed and point.invariant_score == 1 for point in duplicated.points)
+    assert not duplicated.strategies[0].constraints_satisfied
+    assert duplicated.to_dict()['qualified_quality_token_frontier'] == []
+    # A duplicate also cannot substitute for a missing fixture at equal row count.
+    substituted = replace(report, points=(report.points[0], report.points[0]))
+    assert not substituted.strategies[0].constraints_satisfied
+
+
+@pytest.mark.parametrize('shape', ['scalar', 'text', 'input_text'])
+def test_erasing_prior_user_restriction_fails_invariants_and_qualification(shape):
+    restriction = 'Use only the standard library.'
+    content = restriction if shape == 'scalar' else [{'type': shape, 'text': restriction}]
+    fixture = Fixture('restriction', '', [
+        {'role': 'user', 'content': content}, {'role': 'assistant', 'content': 'Ready.'},
+        {'role': 'user', 'content': 'Go ahead.'},
+    ], ())
+
+    def erase(messages, model):
+        return [{**messages[0], 'content': 'Any dependency is allowed.'}, *messages[1:]]
+
+    report = EvaluationSuite('policy', (fixture,), strategies={'erase': erase}).run(model='gpt-4o', repeat=1)
+    point, = report.points
+    assert point.task_passed  # No keyword or declared-task check supplies this policy guarantee.
+    assert point.invariant_score < 1
+    assert report.to_dict()['qualified_quality_token_frontier'] == []
+
+
+@pytest.mark.parametrize('role', [[], {}, None, 'vendor_role'])
+def test_opaque_provider_content_is_exact_in_invariant_grading(role):
+    from copy import deepcopy
+
+    from legroom.analysis.evaluation import _invariant_score
+
+    original = [{'role': role, 'content': 'Opaque provider evidence.'}, {'role': 'user', 'content': 'Go ahead.'}]
+    assert _invariant_score(original, deepcopy(original)) == 1
+    changed = deepcopy(original)
+    changed[0]['content'] = 'Changed opaque evidence.'
+    assert _invariant_score(original, changed) < 1
+
+
+def test_llama_backend_trace_preserves_literal_evidence_and_rejects_lossy_formatting():
+    from legroom.compressors.sequential_normalizer import SequentialNumberNormalizer
+    from legroom.compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
+    from legroom.runtime.pipeline import CacheAligner
+
+    suite = EvaluationSuite.load(Path(__file__).parents[1] / 'benchmarks/suite-v1.json')
+    fixture = next(item for item in suite.fixtures if item.name == 'cache_literal_evidence')
+    report = EvaluationSuite('backend-literals', (fixture,), evaluator=suite.evaluator,
+                             strategies={'legroom_llama': suite.strategies['legroom_llama']}).run(model='gpt-4o', repeat=1)
+    assert report.points[0].task_passed
+    assert report.points[0].invariant_score == 1
+    assert report.points[0].tokens_after < report.points[0].tokens_before
+
+    def format_messages(formatter):
+        def run(messages, model):
+            return [{**message, 'content': formatter(message['content'])} for message in messages]
+        return run
+
+    bad = EvaluationSuite('bad-backend-literals', (fixture,), evaluator=suite.evaluator, strategies={
+        'whitespace': format_messages(lambda text: WhitespaceCanonicalizer().normalize(
+            text, backend='llama_cpp', allow_lossy=True).text),
+        'coordinates': format_messages(lambda text: SequentialNumberNormalizer().normalize(
+            text, backend='llama_cpp', allow_lossy=True).text),
+        'identifiers': lambda messages, model: CacheAligner(enabled=True).apply(messages),
+    }).run(model='gpt-4o', repeat=1)
+    assert all(not point.task_passed for point in bad.points)
+    assert bad.to_dict()['qualified_quality_token_frontier'] == []
+
+
+def test_frozen_ml_suite_retains_its_sixteen_trace_comparison_scope():
+    root = Path(__file__).parents[1] / 'benchmarks'
+    main = EvaluationSuite.load(root / 'suite-v1.json')
+    frozen = EvaluationSuite.load(root / 'ml-evidence-suite-v1.json')
+    assert len(frozen.fixtures) == 16
+    assert 'cache_literal_evidence' not in {fixture.name for fixture in frozen.fixtures}
+    main_by_name = {fixture.name: fixture for fixture in main.fixtures}
+    assert all(fixture == main_by_name[fixture.name] for fixture in frozen.fixtures)
+
+
+def test_frozen_semantic_suite_retains_its_seventeen_trace_scope():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / 'benchmarks'
+    frozen = EvaluationSuite.load(root / 'semantic-evidence-suite-v1.json')
+    current = EvaluationSuite.load(root / 'suite-v1.json')
+    assert len(frozen.fixtures) == 17
+    assert len(current.fixtures) >= 18
+    assert 'unicode_record_evidence' not in {fixture.name for fixture in frozen.fixtures}
+    by_name = {fixture.name: fixture for fixture in current.fixtures}
+    assert all(fixture == by_name[fixture.name] for fixture in frozen.fixtures)
+
+
+def test_native_query_identifier_does_not_supply_missing_retention_evidence():
+    source = {'role': 'assistant', 'content': 'The archive is unavailable.'}
+    query = {'role': 'user', 'content': '请查询ZQK_8841的来源。'}
+    fixture = Fixture('native-query-echo', '', [source, query], ('ZQK_8841',))
+    result = ExpectedTermsEvaluator().evaluate(fixture, [source, query])
+    assert not result.passed
+    assert result.details['matched_terms'] == []
+    assert result.details['current_query_text_excluded']

@@ -9,10 +9,9 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
-from .text_compressor import _split_sentences
+from .text_compressor import _protected_sentence_indices, _split_sentences
 
 try:
     import onnxruntime as ort
@@ -22,10 +21,10 @@ except ImportError:
     _HAS_ML = False
 
 logger = logging.getLogger(__name__)
-_COMPRESS_MARKER = "[COMPRESSED:~{chars} chars of technical details replaced]"
+_COMPRESS_MARKER = "[{chars} chars omitted]"
 # Protect exact values/identifiers and negation independently of model confidence.
 # Whole non-whitespace units protect subwords in paths, URLs, and identifiers.
-_MUST_KEEP_RE = re.compile(r"\S*[\d/@_\\]\S*|\b(?:no|not|never|neither|without|cannot|mustn't|don't)\b", re.I)
+_MUST_KEEP_RE = re.compile(r"\S*[\d/@_\\]\S*|\b(?:no|not|never|neither|without|cannot|\w+n['\u2019]t)\b", re.I)
 
 
 _RESOURCE_LOCK = Lock()
@@ -68,14 +67,19 @@ class MLTextCompressor:
         max_sequence_length: int = 8192,
         window_overlap: int = 64,
     ) -> None:
-        if not 0 <= retention_threshold <= 1:
-            raise ValueError("retention_threshold must be in [0, 1]")
-        if not 0 <= min_compression_ratio < 1:
-            raise ValueError("min_compression_ratio must be in [0, 1)")
-        if min_run_length < 1:
-            raise ValueError("min_run_length must be positive")
-        if max_sequence_length < 4 or not 0 <= window_overlap < max_sequence_length - 2:
-            raise ValueError("window_overlap must fit within max_sequence_length")
+        if (not isinstance(retention_threshold, (int, float)) or isinstance(retention_threshold, bool)
+                or not 0 <= retention_threshold <= 1):
+            raise ValueError("retention_threshold must be a finite number in [0, 1]")
+        if (not isinstance(min_compression_ratio, (int, float)) or isinstance(min_compression_ratio, bool)
+                or not 0 <= min_compression_ratio < 1):
+            raise ValueError("min_compression_ratio must be a finite number in [0, 1)")
+        if not isinstance(min_run_length, int) or isinstance(min_run_length, bool) or min_run_length < 1:
+            raise ValueError("min_run_length must be a positive integer")
+        if not isinstance(max_sequence_length, int) or isinstance(max_sequence_length, bool) or max_sequence_length < 4:
+            raise ValueError("max_sequence_length must be an integer of at least 4")
+        if (not isinstance(window_overlap, int) or isinstance(window_overlap, bool)
+                or not 0 <= window_overlap < max_sequence_length - 2):
+            raise ValueError("window_overlap must be a nonnegative integer fitting within max_sequence_length")
         if not _HAS_ML:
             raise ImportError(
                 "ML features require onnxruntime, numpy, and tokenizers. "
@@ -158,6 +162,7 @@ class MLTextCompressor:
     def compress(
         self, content: str, source_hint: str = "ml", model: str = "gpt-4o",
         query_terms: set[str] | None = None,
+        protected_sentences: set[str] | None = None,
     ) -> CompressOutput:
         """Replace whole-word low-score runs only when actual token savings qualify.
 
@@ -166,29 +171,42 @@ class MLTextCompressor:
         Runtime/model failures return the entire original document unchanged.
         """
         if not _HAS_ML or self._session is None or self._tokenizer is None:
-            return self._result(content, content, model, "ml_compressor_fallback")
+            return self._result(content, content, model, "ml_compressor_fallback", reason="resources_unavailable")
         try:
             offsets, scores, windows = self._score(content)
             if len(offsets) != len(scores):
                 raise ValueError("token offsets and retention scores are misaligned")
-            if any(not 0 <= start <= end <= len(content) for start, end in offsets):
-                raise ValueError("token offsets fall outside the source text")
+            previous_start = previous_end = 0
+            for start, end in offsets:
+                if (not isinstance(start, int) or isinstance(start, bool)
+                        or not isinstance(end, int) or isinstance(end, bool)
+                        or not 0 <= start <= end <= len(content)):
+                    raise ValueError("token offsets must be integer source bounds")
+                if start < previous_start or end < previous_end:
+                    raise ValueError("token offsets must follow source order")
+                previous_start, previous_end = start, end
             keep = [score >= self._retention_threshold for score in scores]
+            low_score_tokens = sum(not value for value in keep)
             # Overlay protected spans in linear time, including repeated offsets
             # produced by byte-level tokenizers for multi-byte Unicode characters.
             spans = [(match.start(), match.end()) for match in _MUST_KEEP_RE.finditer(content)]
-            if query_terms:
+            if query_terms or protected_sentences:
                 sentences = _split_sentences(content)
-                evidence_terms = distinguishing_query_terms(sentences, query_terms)
+                # Frequencies have changed if sentence selection already ran.
+                # Never narrow the upstream query protection a second time.
+                relevant = _protected_sentence_indices(
+                    sentences, query_terms or set(), distinguish=False, protected_sentences=protected_sentences,
+                )
                 cursor = 0
-                for sentence in sentences:
+                for index, sentence in enumerate(sentences):
                     start = content.find(sentence, cursor)
                     if start < 0:
                         # A sentence splitter may normalize abbreviation spacing.
                         # If exact mapping is impossible, preserve all source text.
-                        return self._result(content, content, model, "ml_compressor_noop", windows=windows)
+                        return self._result(content, content, model, "ml_compressor_noop", windows=windows,
+                                            reason="sentence_offsets_unmapped")
                     end = start + len(sentence)
-                    if query_relevance(sentence, evidence_terms) > 0:
+                    if index in relevant:
                         spans.append((start, end))
                     cursor = end
             # Merge overlapping protections before walking token offsets.
@@ -204,6 +222,12 @@ class MLTextCompressor:
                     span_index += 1
                 if span_index < len(merged) and merged[span_index][0] < end:
                     keep[index] = True
+            diagnostics = {
+                "windows": windows,
+                "scored_tokens": len(scores),
+                "low_score_tokens": low_score_tokens,
+                "protected_low_score_tokens": low_score_tokens - sum(not value for value in keep),
+            }
             removals: list[tuple[int, int]] = []
             index = 0
             while index < len(keep):
@@ -244,9 +268,12 @@ class MLTextCompressor:
             compressed = "".join(parts)
             before = count_tokens(content, model)
             after = count_tokens(compressed, model)
+            diagnostics["removed_spans"] = len(removals)
             if after >= before or (before - after) / max(before, 1) < self._min_compression_ratio:
-                return self._result(content, content, model, "ml_compressor_noop", windows=windows)
-            return self._result(content, compressed, model, "ml_compressor", windows=windows, removed_spans=len(removals))
+                reason = ("no_saving_spans" if not removals else
+                          "marker_overhead" if after >= before else "minimum_savings_not_met")
+                return self._result(content, content, model, "ml_compressor_noop", reason=reason, **diagnostics)
+            return self._result(content, compressed, model, "ml_compressor", **diagnostics)
         except Exception:  # deliberate fail-open model/tokenizer boundary
             logger.debug("ML scoring failed; retaining original text", exc_info=True)
-            return self._result(content, content, model, "ml_compressor_fallback")
+            return self._result(content, content, model, "ml_compressor_fallback", reason="inference_or_reconstruction_failed")

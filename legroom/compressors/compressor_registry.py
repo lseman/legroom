@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import string
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from threading import RLock
 from typing import Any
 
 # LRU cache for _compute_salience (avoids recomputing unchanged content).
 # Increased to 1024 for better hit rates in proxy mode where tool outputs repeat.
-_salience_cache: dict[str, float] = {}
+_salience_cache: OrderedDict[str, float] = OrderedDict()
+_salience_cache_lock = RLock()
 _SALIENCE_CACHE_MAX = 1024
 
 # Stopwords set — created once at module load.
@@ -45,49 +47,34 @@ def _compute_salience(content: str) -> float:
         return 0.0
 
     # Check cache by content hash (fast path for unchanged messages)
-    cache_key = hashlib.md5(content.encode()).hexdigest()[:16]
-    cached = _salience_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    cache_key = hashlib.sha256(content.encode()).hexdigest()
+    with _salience_cache_lock:
+        cached = _salience_cache.get(cache_key)
+        if cached is not None:
+            _salience_cache.move_to_end(cache_key)
+            return cached
 
-    # Tokenize — strip common punctuation for comparison
-    words = content.split()
-    if not words:
+    # Retain only cleaned words; raw split strings need not remain live.
+    clean_words = [word.lower().strip(string.punctuation) for word in content.split()]
+    n = len(clean_words)
+    if not n:
         return 0.0
 
-    n = len(words)
-
-    # Clean words for comparison (strip surrounding punctuation)
-    clean_words = [w.lower().strip(string.punctuation) for w in words if isinstance(w, str)]
-
-    # --- TF-style term weighting ---
-    # Count frequency of each unique word.  Rare-but-present words get high
-    # weight (like IDF); very common stop-words get zero.
+    # Repeated words share one weight. Avoid four additional per-word arrays
+    # for TF scores, normalization, position weights, and weighted products.
     freq = Counter(clean_words)
-    tf_scores = []
-    for w in clean_words:
-        if w in _STOPWORDS or len(w) < 2:
-            tf_scores.append(0.0)
-            continue
-        # Inverse frequency: rarer words score higher
-        count = freq[w]
-        tf_score = 1.0 / max(count, 1)
-        # Bonus for longer (more specific) words
-        tf_score *= min(len(w) / 4.0, 2.0)
-        tf_scores.append(tf_score)
-
-    # Normalize TF scores to [0, 1]
-    if tf_scores:
-        max_tf = max(tf_scores)
-        tf_normalized = [s / max_tf for s in tf_scores] if max_tf > 0 else [0.0] * len(tf_scores)
-    else:
-        return 0.0
+    term_scores = {
+        word: 0.0 if word in _STOPWORDS or len(word) < 2
+        else (1.0 / count) * min(len(word) / 4.0, 2.0)
+        for word, count in freq.items()
+    }
+    max_tf = max(term_scores.values(), default=0.0)
 
     # --- Position decay ---
     # Exponential decay: position p gets weight decay^p (decayed over 1/4 of doc length).
     # First ~25% of the document gets substantially more weight.
     decay_per_pos = 0.7 ** max(1, n // 4)
-    pos_scores = [decay_per_pos ** (i / max(n // 4, 1)) for i in range(n)]
+    position_scale = max(n // 4, 1)
 
     # --- Document-length density bonus ---
     # Very short docs (< 50 words) lack context; very long ones (> 2000)
@@ -102,21 +89,26 @@ def _compute_salience(content: str) -> float:
         density_score = 0.8 * (1.0 + 100 / max(n, 1))
 
     # --- Combine per-token scores, then average ---
-    weighted_scores = [
-        tf_normalized[i] * pos_scores[i]
-        for i in range(n)
-    ]
-    avg_score = sum(weighted_scores) / n if n > 0 else 0.0
+    avg_score = (
+        sum(term_scores[word] / max_tf * decay_per_pos ** (index / position_scale)
+            for index, word in enumerate(clean_words)) / n
+        if max_tf > 0 else 0.0
+    )
 
     # Blend with document-level density score to avoid ultra-short docs getting 0
     salience = 0.8 * avg_score + 0.2 * min(density_score, 1.0)
     result = round(min(max(salience, 0.0), 1.0), 4)
 
-    # Cache result (LRU — evict oldest when full)
-    if len(_salience_cache) >= _SALIENCE_CACHE_MAX:
-        # Evict the first key inserted
-        _salience_cache.pop(next(iter(_salience_cache)))
-    _salience_cache[cache_key] = result
+    # Computation stays outside the lock. Admission and eviction are atomic;
+    # a concurrent computation of the same source only refreshes that entry.
+    with _salience_cache_lock:
+        if _SALIENCE_CACHE_MAX > 0:
+            if cache_key in _salience_cache:
+                _salience_cache.move_to_end(cache_key)
+            else:
+                while len(_salience_cache) >= _SALIENCE_CACHE_MAX:
+                    _salience_cache.popitem(last=False)
+            _salience_cache[cache_key] = result
 
     return result
 

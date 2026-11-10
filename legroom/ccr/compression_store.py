@@ -60,12 +60,17 @@ class CompressionStore:
         model in a marker) so the stored key matches what the model was told
         to retrieve. Otherwise a hash is derived from the content.
         """
+        if explicit_hash is not None and (
+            not isinstance(explicit_hash, str) or not 1 <= len(explicit_hash) <= 64
+            or any(character not in "0123456789abcdef" for character in explicit_hash)
+        ):
+            raise ValueError("explicit_hash must be 1 to 64 lowercase hexadecimal characters")
         original_bytes = original.encode("utf-8")
         size_before, size_after = len(original_bytes), len(compressed.encode("utf-8"))
         size = size_before + size_after
         if self._max_bytes is not None and size > self._max_bytes:
             raise ValueError("content exceeds the retrieval store byte capacity")
-        content_hash = explicit_hash or hashlib.sha256(original_bytes).hexdigest()[:16]
+        content_hash = explicit_hash if explicit_hash is not None else hashlib.sha256(original_bytes).hexdigest()[:16]
         entry = {
             "original": original, "compressed": compressed,
             "size_before": size_before, "size_after": size_after,

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from .ir import CompressionRisk, Conversation
+from .ir import CompressionRisk, Conversation, Provenance, _classify_message
 
 
 @dataclass(frozen=True)
@@ -23,25 +24,25 @@ class RiskPolicy:
     """Classify once and restore protected messages after every phase."""
 
     def assess(self, conversation: Conversation) -> RiskAssessment:
+        return self._assess((message.provenance, message.risk) for message in conversation.messages)
+
+    def assess_mappings(self, messages: Iterable[Mapping[str, Any]]) -> RiskAssessment:
+        """Classify provider mappings without copying or parsing payload blocks."""
+        return self._assess(_classify_message(str(message.get("role", "")), message) for message in messages)
+
+    @staticmethod
+    def _assess(classifications: Iterable[tuple[Provenance, CompressionRisk]]) -> RiskAssessment:
         protected: set[int] = set()
         labels: list[dict[str, Any]] = []
-        for index, message in enumerate(conversation.messages):
-            if message.risk in {CompressionRisk.IMMUTABLE, CompressionRisk.EXACT}:
+        latest_user: int | None = None
+        for index, (provenance, risk) in enumerate(classifications):
+            if risk in {CompressionRisk.IMMUTABLE, CompressionRisk.EXACT}:
                 protected.add(index)
-            labels.append(
-                {
-                    "index": index,
-                    "provenance": message.provenance.value,
-                    "risk": message.risk.value,
-                }
-            )
-        # The active user request is immutable. A trailing assistant/tool
-        # result may be historical context and remains governed by its own
-        # provenance label rather than being protected merely by position.
-        for index in range(len(conversation.messages) - 1, -1, -1):
-            if conversation.messages[index].provenance.value == "user":
-                protected.add(index)
-                break
+            if provenance is Provenance.USER:
+                latest_user = index
+            labels.append({"index": index, "provenance": provenance.value, "risk": risk.value})
+        if latest_user is not None:
+            protected.add(latest_user)
         return RiskAssessment(tuple(sorted(protected)), tuple(labels))
 
     def restore(
@@ -51,7 +52,9 @@ class RiskPolicy:
         assessment: RiskAssessment,
     ) -> list[dict[str, Any]]:
         if len(candidate) != len(original):
-            return candidate
+            # Positional restoration cannot safely map shifted messages. A
+            # protected conversation must not bypass policy on a shape change.
+            return deepcopy(original) if assessment.protected_indices else candidate
         restored = list(candidate)
         for index in assessment.protected_indices:
             restored[index] = deepcopy(original[index])

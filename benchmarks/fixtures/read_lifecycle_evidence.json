@@ -1,0 +1,147 @@
+{
+  "description": "Completed evidence with pending, failed, overlapping, ambiguous, unknown-range, and sequential native file operations.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Keep completed file evidence and its source association exact."
+    },
+    {
+      "type": "function_call",
+      "call_id": "pending_original",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"pending.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "pending_original",
+      "output": "PENDING: observation 0 retains source key PENDING_00 and measured value 0.\nPENDING: observation 1 retains source key PENDING_01 and measured value 17.\nPENDING: observation 2 retains source key PENDING_02 and measured value 34.\nPENDING: observation 3 retains source key PENDING_03 and measured value 51.\nPENDING: observation 4 retains source key PENDING_04 and measured value 68.\nPENDING: observation 5 retains source key PENDING_05 and measured value 85.\nPENDING: observation 6 retains source key PENDING_06 and measured value 102.\nPENDING: observation 7 retains source key PENDING_07 and measured value 119.\nPENDING: observation 8 retains source key PENDING_08 and measured value 136.\nPENDING: observation 9 retains source key PENDING_09 and measured value 153.\nPENDING: observation 10 retains source key PENDING_10 and measured value 170.\nPENDING: observation 11 retains source key PENDING_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "pending_next",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"pending.py\"}"
+    },
+    {
+      "type": "function_call",
+      "call_id": "failed_original",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"failed.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "failed_original",
+      "output": "FAILED: observation 0 retains source key FAILED_00 and measured value 0.\nFAILED: observation 1 retains source key FAILED_01 and measured value 17.\nFAILED: observation 2 retains source key FAILED_02 and measured value 34.\nFAILED: observation 3 retains source key FAILED_03 and measured value 51.\nFAILED: observation 4 retains source key FAILED_04 and measured value 68.\nFAILED: observation 5 retains source key FAILED_05 and measured value 85.\nFAILED: observation 6 retains source key FAILED_06 and measured value 102.\nFAILED: observation 7 retains source key FAILED_07 and measured value 119.\nFAILED: observation 8 retains source key FAILED_08 and measured value 136.\nFAILED: observation 9 retains source key FAILED_09 and measured value 153.\nFAILED: observation 10 retains source key FAILED_10 and measured value 170.\nFAILED: observation 11 retains source key FAILED_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "failed_edit",
+      "name": "Edit",
+      "arguments": "{\"file_path\":\"failed.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "failed_edit",
+      "output": "Edit was rejected.",
+      "is_error": true
+    },
+    {
+      "type": "function_call",
+      "call_id": "overlap_original",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"overlap.py\"}"
+    },
+    {
+      "type": "function_call",
+      "call_id": "overlap_next",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"overlap.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "overlap_next",
+      "output": "OVERLAP_NEXT: observation 0 retains source key OVERLAP_NEXT_00 and measured value 0.\nOVERLAP_NEXT: observation 1 retains source key OVERLAP_NEXT_01 and measured value 17.\nOVERLAP_NEXT: observation 2 retains source key OVERLAP_NEXT_02 and measured value 34.\nOVERLAP_NEXT: observation 3 retains source key OVERLAP_NEXT_03 and measured value 51.\nOVERLAP_NEXT: observation 4 retains source key OVERLAP_NEXT_04 and measured value 68.\nOVERLAP_NEXT: observation 5 retains source key OVERLAP_NEXT_05 and measured value 85.\nOVERLAP_NEXT: observation 6 retains source key OVERLAP_NEXT_06 and measured value 102.\nOVERLAP_NEXT: observation 7 retains source key OVERLAP_NEXT_07 and measured value 119.\nOVERLAP_NEXT: observation 8 retains source key OVERLAP_NEXT_08 and measured value 136.\nOVERLAP_NEXT: observation 9 retains source key OVERLAP_NEXT_09 and measured value 153.\nOVERLAP_NEXT: observation 10 retains source key OVERLAP_NEXT_10 and measured value 170.\nOVERLAP_NEXT: observation 11 retains source key OVERLAP_NEXT_11 and measured value 187."
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "overlap_original",
+      "output": "OVERLAP_ORIGINAL: observation 0 retains source key OVERLAP_ORIGINAL_00 and measured value 0.\nOVERLAP_ORIGINAL: observation 1 retains source key OVERLAP_ORIGINAL_01 and measured value 17.\nOVERLAP_ORIGINAL: observation 2 retains source key OVERLAP_ORIGINAL_02 and measured value 34.\nOVERLAP_ORIGINAL: observation 3 retains source key OVERLAP_ORIGINAL_03 and measured value 51.\nOVERLAP_ORIGINAL: observation 4 retains source key OVERLAP_ORIGINAL_04 and measured value 68.\nOVERLAP_ORIGINAL: observation 5 retains source key OVERLAP_ORIGINAL_05 and measured value 85.\nOVERLAP_ORIGINAL: observation 6 retains source key OVERLAP_ORIGINAL_06 and measured value 102.\nOVERLAP_ORIGINAL: observation 7 retains source key OVERLAP_ORIGINAL_07 and measured value 119.\nOVERLAP_ORIGINAL: observation 8 retains source key OVERLAP_ORIGINAL_08 and measured value 136.\nOVERLAP_ORIGINAL: observation 9 retains source key OVERLAP_ORIGINAL_09 and measured value 153.\nOVERLAP_ORIGINAL: observation 10 retains source key OVERLAP_ORIGINAL_10 and measured value 170.\nOVERLAP_ORIGINAL: observation 11 retains source key OVERLAP_ORIGINAL_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "unique_original",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"ambiguous.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "unique_original",
+      "output": "AMBIGUOUS: observation 0 retains source key AMBIGUOUS_00 and measured value 0.\nAMBIGUOUS: observation 1 retains source key AMBIGUOUS_01 and measured value 17.\nAMBIGUOUS: observation 2 retains source key AMBIGUOUS_02 and measured value 34.\nAMBIGUOUS: observation 3 retains source key AMBIGUOUS_03 and measured value 51.\nAMBIGUOUS: observation 4 retains source key AMBIGUOUS_04 and measured value 68.\nAMBIGUOUS: observation 5 retains source key AMBIGUOUS_05 and measured value 85.\nAMBIGUOUS: observation 6 retains source key AMBIGUOUS_06 and measured value 102.\nAMBIGUOUS: observation 7 retains source key AMBIGUOUS_07 and measured value 119.\nAMBIGUOUS: observation 8 retains source key AMBIGUOUS_08 and measured value 136.\nAMBIGUOUS: observation 9 retains source key AMBIGUOUS_09 and measured value 153.\nAMBIGUOUS: observation 10 retains source key AMBIGUOUS_10 and measured value 170.\nAMBIGUOUS: observation 11 retains source key AMBIGUOUS_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "reused",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"ambiguous.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "reused",
+      "output": "Uncertain association."
+    },
+    {
+      "type": "function_call",
+      "call_id": "reused",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"other.py\"}"
+    },
+    {
+      "type": "function_call",
+      "call_id": "unknown_original",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"partial.py\",\"offset\":10}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "unknown_original",
+      "output": "UNKNOWN_RANGE: observation 0 retains source key UNKNOWN_RANGE_00 and measured value 0.\nUNKNOWN_RANGE: observation 1 retains source key UNKNOWN_RANGE_01 and measured value 17.\nUNKNOWN_RANGE: observation 2 retains source key UNKNOWN_RANGE_02 and measured value 34.\nUNKNOWN_RANGE: observation 3 retains source key UNKNOWN_RANGE_03 and measured value 51.\nUNKNOWN_RANGE: observation 4 retains source key UNKNOWN_RANGE_04 and measured value 68.\nUNKNOWN_RANGE: observation 5 retains source key UNKNOWN_RANGE_05 and measured value 85.\nUNKNOWN_RANGE: observation 6 retains source key UNKNOWN_RANGE_06 and measured value 102.\nUNKNOWN_RANGE: observation 7 retains source key UNKNOWN_RANGE_07 and measured value 119.\nUNKNOWN_RANGE: observation 8 retains source key UNKNOWN_RANGE_08 and measured value 136.\nUNKNOWN_RANGE: observation 9 retains source key UNKNOWN_RANGE_09 and measured value 153.\nUNKNOWN_RANGE: observation 10 retains source key UNKNOWN_RANGE_10 and measured value 170.\nUNKNOWN_RANGE: observation 11 retains source key UNKNOWN_RANGE_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "bounded_next",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"partial.py\",\"offset\":0,\"limit\":100}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "bounded_next",
+      "output": "BOUNDED: observation 0 retains source key BOUNDED_00 and measured value 0.\nBOUNDED: observation 1 retains source key BOUNDED_01 and measured value 17.\nBOUNDED: observation 2 retains source key BOUNDED_02 and measured value 34.\nBOUNDED: observation 3 retains source key BOUNDED_03 and measured value 51.\nBOUNDED: observation 4 retains source key BOUNDED_04 and measured value 68.\nBOUNDED: observation 5 retains source key BOUNDED_05 and measured value 85.\nBOUNDED: observation 6 retains source key BOUNDED_06 and measured value 102.\nBOUNDED: observation 7 retains source key BOUNDED_07 and measured value 119.\nBOUNDED: observation 8 retains source key BOUNDED_08 and measured value 136.\nBOUNDED: observation 9 retains source key BOUNDED_09 and measured value 153.\nBOUNDED: observation 10 retains source key BOUNDED_10 and measured value 170.\nBOUNDED: observation 11 retains source key BOUNDED_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "sequential_old",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"sequential.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "sequential_old",
+      "output": "OLD: observation 0 retains source key OLD_00 and measured value 0.\nOLD: observation 1 retains source key OLD_01 and measured value 17.\nOLD: observation 2 retains source key OLD_02 and measured value 34.\nOLD: observation 3 retains source key OLD_03 and measured value 51.\nOLD: observation 4 retains source key OLD_04 and measured value 68.\nOLD: observation 5 retains source key OLD_05 and measured value 85.\nOLD: observation 6 retains source key OLD_06 and measured value 102.\nOLD: observation 7 retains source key OLD_07 and measured value 119.\nOLD: observation 8 retains source key OLD_08 and measured value 136.\nOLD: observation 9 retains source key OLD_09 and measured value 153.\nOLD: observation 10 retains source key OLD_10 and measured value 170.\nOLD: observation 11 retains source key OLD_11 and measured value 187."
+    },
+    {
+      "type": "function_call",
+      "call_id": "sequential_new",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"sequential.py\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "sequential_new",
+      "output": "CURRENT: observation 0 retains source key CURRENT_00 and measured value 0.\nCURRENT: observation 1 retains source key CURRENT_01 and measured value 17.\nCURRENT: observation 2 retains source key CURRENT_02 and measured value 34.\nCURRENT: observation 3 retains source key CURRENT_03 and measured value 51.\nCURRENT: observation 4 retains source key CURRENT_04 and measured value 68.\nCURRENT: observation 5 retains source key CURRENT_05 and measured value 85.\nCURRENT: observation 6 retains source key CURRENT_06 and measured value 102.\nCURRENT: observation 7 retains source key CURRENT_07 and measured value 119.\nCURRENT: observation 8 retains source key CURRENT_08 and measured value 136.\nCURRENT: observation 9 retains source key CURRENT_09 and measured value 153.\nCURRENT: observation 10 retains source key CURRENT_10 and measured value 170.\nCURRENT: observation 11 retains source key CURRENT_11 and measured value 187."
+    },
+    {
+      "role": "user",
+      "content": "Report the completed observations and their file associations. Pending or ambiguous calls do not establish replacement evidence."
+    }
+  ]
+}

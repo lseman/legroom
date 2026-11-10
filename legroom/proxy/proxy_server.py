@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from .._version import __version__
 from ..analysis.budget import BudgetCompressor, BudgetResult
 from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
+from ..ccr.marker_resolution import parse_retrieval_arguments
 from ..ccr.tool_injection import create_ccr_tool_definition
 from ..integration.calibration import CalibrationConfig, CalibrationController
 from ..integration.provider_cache import (
@@ -78,6 +80,49 @@ class _UpstreamStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.aclose()
+
+
+_SURROGATE_CODEPOINT = re.compile(r"[\ud800-\udfff]")
+
+
+def _parse_request_json(raw: bytes) -> Any:
+    """Reject ambiguous objects and non-JSON numbers before choosing evidence."""
+    def object_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise json.JSONDecodeError("duplicate object field", "", 0)
+            result[key] = value
+        return result
+
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise json.JSONDecodeError("non-finite JSON number", "", 0)
+        return number
+
+    def reject_constant(value: str) -> Any:
+        raise json.JSONDecodeError("non-JSON numeric constant", "", 0)
+
+    try:
+        document = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=object_fields,
+                              parse_float=finite_float, parse_constant=reject_constant)
+        pending = [document]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                if _SURROGATE_CODEPOINT.search(value):
+                    raise json.JSONDecodeError("unpaired Unicode surrogate", "", 0)
+            elif isinstance(value, dict):
+                pending.extend(value)
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+        return document
+    except json.JSONDecodeError:
+        raise
+    except (RecursionError, ValueError) as exc:
+        raise json.JSONDecodeError("request JSON exceeds parser limits", "", 0) from exc
 
 
 class _BudgetExceeded(Exception):
@@ -405,7 +450,7 @@ class LegroomProxy:
             body_mutated = False
 
             if path in {"/v1/chat/completions", "/v1/responses"}:
-                body = json.loads(original_body)
+                body = _parse_request_json(original_body)
                 if not isinstance(body, dict):
                     return JSONResponse(
                         {"error": {"type": "invalid_request", "message": "JSON body must be an object"}},
@@ -420,7 +465,9 @@ class LegroomProxy:
                     frozen_cost = max(0, estimate_request_tokens(body, view) - count_tokens_messages(view.messages, view.model))
                     selected_budget = max(1, self.target_budget - frozen_cost)
                 policy = json.dumps({
-                    "version": 3, "ccr": path == "/v1/chat/completions",
+                    "version": 5, "ccr": path == "/v1/chat/completions",
+                    "sequential_normalization": False, "whitespace_normalization": False,
+                    "cache_align_enabled": False,
                     "backend": self.backend,
                     "target_budget": self.target_budget,
                     "selected_budget": selected_budget,
@@ -465,12 +512,12 @@ class LegroomProxy:
                         optimize=True,
                         protect_recent=0,
                         ccr_enabled=path == "/v1/chat/completions",
-                        read_lifecycle_enabled=True,
+                        read_lifecycle_enabled=path == "/v1/chat/completions",
                         disabled_phases=self._calibration.disabled_phases,
                         backend=self.backend,
-                        # Normalize volatile values (UUIDs/timestamps/hex IDs)
-                        # so the prompt prefix stays byte-identical turn over turn.
-                        cache_align_enabled=self.backend == "llama_cpp",
+                        # UUIDs, timestamps, and hashes can be answer evidence.
+                        # Backend choice does not authorize replacing their values.
+                        cache_align_enabled=False,
                         # Decompose into stable prefix + conversation tail so
                         # the compressed prefix is cached and reused identically
                         # across requests — the key to llama.cpp KV cache hits.
@@ -795,15 +842,10 @@ class LegroomProxy:
             tool_messages = []
             for call in retrieve_calls:
                 func = call.get("function", {})
-                try:
-                    args = json.loads(func.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    args = {}
-                hash_key = args.get("hash") if isinstance(args, dict) else None
-                valid_hash = isinstance(hash_key, str) and bool(hash_key)
-                original = self._compression_store.retrieve(hash_key) if isinstance(hash_key, str) and hash_key else None
-                if not valid_hash:
-                    result_content = "[Invalid ccr_retrieve arguments: expected an object with a nonempty string hash.]"
+                hash_key = parse_retrieval_arguments(func.get("arguments"))
+                original = self._compression_store.retrieve(hash_key) if hash_key is not None else None
+                if hash_key is None:
+                    result_content = "[Invalid ccr_retrieve arguments: expected an object with a 1-64 character lowercase hexadecimal hash.]"
                 elif original is not None:
                     self._state.record_ccr_retrieve()
                     result_content = original

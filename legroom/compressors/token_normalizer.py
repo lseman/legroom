@@ -1,33 +1,15 @@
-"""Token-level verification and optimization for llama.cpp KV cache alignment.
+"""Token verification and fingerprints with exact source-text preservation.
 
-This module provides token-level verification and optimization for KV cache
-alignment. It works on top of character-level normalizers to ensure that
-normalized text produces **identical token sequences** across turns.
-
-Key features:
-1. **Verification**: After character-level normalization, verifies that
-   the normalized text produces identical tokens to expected canonical forms
-2. **Optimization**: Detects cases where character-level normalization
-   is not enough and applies token-level adjustments
-3. **Cache fingerprinting**: Generates deterministic token fingerprints
-   for KV cache matching
-
-Usage::
-
-    from legroom.compressors.token_normalizer import (
-        TokenNormalizer,
-    )
-
-    normalizer = TokenNormalizer()
-    result = normalizer.verify(text, expected_tokens, backend="llama_cpp")
-
-The token-level approach complements character-level normalization:
-- Character-level: replaces `:42` → `:LN` in text
-- Token-level: verifies `:LN` produces the same tokens as other `:LN`
+Uses the selected tiktoken encoding as a local representation. This is not
+verification against a llama.cpp model's native tokenizer or an upstream KV
+cache. Canonical tokenization is checked for an exact text round trip without
+rewriting the input.
 """
 
 from __future__ import annotations
 
+import hashlib
+import struct
 from dataclasses import dataclass
 
 import tiktoken
@@ -51,30 +33,19 @@ class TokenNormalizationResult:
 
 
 class TokenNormalizer:
-    """Token-level verification and optimization for KV cache alignment.
-
-    This normalizer works at the token level to:
-    1. Verify that normalized text produces consistent token sequences
-    2. Generate deterministic token fingerprints for KV cache matching
-    3. Detect and fix token-level inconsistencies
-
-    The key insight is that two texts with identical semantic content
-    must produce identical token sequences for KV cache hits. Token-level
-    normalization ensures this by working at the exact granularity of
-    llama.cpp's KV cache matching.
-    """
+    """Verify local token sequences and fingerprints without rewriting source."""
 
     def __init__(self) -> None:
-        self._encoding: tiktoken.Encoding | None = None
+        self._encodings: dict[str, tiktoken.Encoding] = {}
 
     def get_encoding(self, model: str = "gpt-4o") -> tiktoken.Encoding:
-        """Get or create the tiktoken encoding for a model."""
-        if self._encoding is None:
+        """Get or create the model's encoding without reusing another model's."""
+        if model not in self._encodings:
             try:
-                self._encoding = tiktoken.encoding_for_model(model)
+                self._encodings[model] = tiktoken.encoding_for_model(model)
             except KeyError:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-        return self._encoding
+                self._encodings[model] = tiktoken.get_encoding("cl100k_base")
+        return self._encodings[model]
 
     def verify(
         self,
@@ -99,11 +70,11 @@ class TokenNormalizer:
             return TokenNormalizationResult(text=text)
 
         encoding = self.get_encoding(model)
-        tokens = encoding.encode(text)
+        tokens = encoding.encode(text, disallowed_special=())
         token_count = len(tokens)
 
         # Generate deterministic fingerprint
-        fingerprint = self._generate_fingerprint(tokens)
+        fingerprint = self._generate_fingerprint(tokens, encoding.name)
 
         # Verify against expected tokens if provided
         verified = False
@@ -126,10 +97,8 @@ class TokenNormalizer:
     ) -> TokenNormalizationResult:
         """Optimize text for KV cache alignment at token level.
 
-        Applies token-level optimizations to improve KV cache hit rates:
-        1. Ensures whitespace consistency at token boundaries
-        2. Normalizes Unicode at token level (not just character level)
-        3. Detects and fixes token-level inconsistencies
+        Uses canonical tokenization directly and verifies an exact text round
+        trip. It does not rewrite whitespace or claim upstream cache gains.
 
         Args:
             text: The text to optimize.
@@ -143,118 +112,29 @@ class TokenNormalizer:
             return TokenNormalizationResult(text=text)
 
         encoding = self.get_encoding(model)
-        original_tokens = encoding.encode(text)
+        original_tokens = encoding.encode(text, disallowed_special=())
 
-        # Apply token-level optimizations
-        optimized_tokens = self._optimize_tokens(original_tokens, encoding)
-
-        # Decode back to text
-        optimized_text = encoding.decode(optimized_tokens)
-
-        # Generate fingerprint
-        fingerprint = self._generate_fingerprint(optimized_tokens)
-
+        # The encoder already returns the canonical sequence for this text.
+        # Rewriting individual tokens cannot improve that sequence while also
+        # preserving exact source text and canonical round-trip equality.
         return TokenNormalizationResult(
-            text=optimized_text,
-            token_count=len(optimized_tokens),
-            verified=optimized_tokens == original_tokens or self._verify_optimization(
-                optimized_text, optimized_tokens, encoding
-            ),
-            token_fingerprint=fingerprint,
+            text=text,
+            token_count=len(original_tokens),
+            verified=encoding.decode(original_tokens) == text,
+            token_fingerprint=self._generate_fingerprint(original_tokens, encoding.name),
         )
 
-    def _optimize_tokens(
-        self, tokens: list[int], encoding: tiktoken.Encoding
-    ) -> list[int]:
-        """Apply token-level optimizations.
-
-        Strategies:
-        1. Merge consecutive whitespace tokens
-        2. Normalize Unicode at token level
-        3. Align token boundaries
-        """
-        # Strategy 1: Merge consecutive whitespace tokens
-        tokens = self._merge_whitespace_tokens(tokens, encoding)
-
-        # Strategy 2: Normalize Unicode token sequences
-        tokens = self._normalize_unicode_tokens(tokens, encoding)
-
-        return tokens
-
-    def _merge_whitespace_tokens(
-        self, tokens: list[int], encoding: tiktoken.Encoding
-    ) -> list[int]:
-        """Merge consecutive whitespace tokens into single token.
-
-        Multiple whitespace tokens (spaces, tabs, newlines) tokenize
-        to different sequences. Merging them ensures consistent token
-        sequences for semantically identical text.
-        """
-        if not tokens:
-            return tokens
-
-        result: list[int] = []
-        i = 0
-
-        while i < len(tokens):
-            # Check if this is a whitespace token
-            token_text = encoding.decode([tokens[i]])
-            if token_text.isspace():
-                # Start of whitespace run
-                run_tokens = [tokens[i]]
-                i += 1
-
-                # Collect consecutive whitespace tokens
-                while i < len(tokens):
-                    next_text = encoding.decode([tokens[i]])
-                    if next_text.isspace():
-                        run_tokens.append(tokens[i])
-                        i += 1
-                    else:
-                        break
-
-                # Replace with single space token
-                result.append(encoding.encode(" ")[0])
-            else:
-                result.append(tokens[i])
-                i += 1
-
-        return result
-
-    def _normalize_unicode_tokens(
-        self, tokens: list[int], encoding: tiktoken.Encoding
-    ) -> list[int]:
-        """Normalize Unicode token sequences.
-
-        Detects token sequences that represent different Unicode
-        representations of the same character and normalizes them.
-        """
-        # This is a simplified implementation - full version would
-        # decode tokens, check Unicode forms, and re-encode.
-        # For now, we rely on character-level normalization.
-        return tokens
-
-    def _verify_optimization(
-        self,
-        optimized_text: str,
-        optimized_tokens: list[int],
-        encoding: tiktoken.Encoding,
-    ) -> bool:
-        """Verify that optimization produces consistent tokens."""
-        verified_tokens = encoding.encode(optimized_text)
-        return verified_tokens == optimized_tokens
-
-    def _generate_fingerprint(self, tokens: list[int]) -> str:
-        """Generate deterministic fingerprint from token sequence.
-
-        Creates a hash of the token sequence for KV cache matching.
-        """
-        import hashlib
-
-        # Use first 16 tokens for fingerprint (sufficient for uniqueness)
-        fingerprint_tokens = tokens[:16]
-        data = ",".join(str(t) for t in fingerprint_tokens)
-        return hashlib.md5(data.encode()).hexdigest()[:8]
+    def _generate_fingerprint(self, tokens: list[int], encoding_name: str) -> str:
+        """Fingerprint the complete local representation with bounded scratch space."""
+        digest = hashlib.sha256(b"legroom-token-fingerprint-v2\0")
+        name = encoding_name.encode("utf-8")
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
+        digest.update(len(tokens).to_bytes(8, "big"))
+        for start in range(0, len(tokens), 4096):
+            chunk = tokens[start:start + 4096]
+            digest.update(struct.pack(f">{len(chunk)}I", *chunk))
+        return digest.hexdigest()
 
 
 # Module-level instance for convenience

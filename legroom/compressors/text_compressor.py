@@ -3,7 +3,7 @@
 Optimized with:
   1. Per-document IDF scores computed in one pass
   2. Sentence splitting cache to avoid re-splitting identical content
-  3. Combined whitespace normalization where possible
+  3. Retained sentence text preserves internal whitespace
   4. Fast dict lookups for IDF scoring
 
 This is the single biggest win for plain-text tool outputs (grep results,
@@ -17,10 +17,11 @@ import math
 import re
 import sys
 from collections import Counter, OrderedDict
+from itertools import chain, islice
 from threading import RLock
 from typing import Literal
 
-from ..analysis.query_relevance import distinguishing_query_terms, lexical_terms, query_relevance
+from ..analysis.query_relevance import lexical_terms, query_evidence_indices
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -51,14 +52,16 @@ _SENTENCE_BOUNDARY = re.compile(
 )
 _SENTENCE_OPENERS = frozenset('"\'(（[【“‘«「『')  # noqa: RUF001 — intentional Unicode sentence punctuation
 
-# Pre-compiled whitespace normalization patterns for text_compressor.compress
-# Note: 3 separate re.sub calls are faster than a Python character loop
-# because the C-optimized regex engine beats pure Python loops.
-_WS_NORM = re.compile(r"[ \t]+")
-_NL_TRIPLE = re.compile(r"\n{3,}")
-_WS_NL = re.compile(r"[ \t]+\n")
+_COMPRESS_SUMMARY = "[{n} sentences omitted]"
 
-_COMPRESS_SUMMARY = "[~{n} sentences omitted]"
+# A following sentence may carry a constraint through a backward reference
+# rather than repeating the queried name. This conservative English cue does
+# not attempt general coreference or translation.
+_BACKWARD_REFERENCE = re.compile(
+    r"^[\s\"'\u201c\u2018(]*"
+    r"(?:(?:however|but|yet|nevertheless|nonetheless|therefore|instead|otherwise|also)[,\s]+)?"
+    r"(?:it|its|they|their|this|that|these|those)\b", re.IGNORECASE,
+)
 
 class _SentenceSplitCache:
     """Bound retained Python strings/tuples, with immutable shared values.
@@ -214,8 +217,21 @@ def _score_sentences(
     if n == 0:
         return []
 
-    # Tokenize all sentences
-    tokenized = [_tokenize(s) for s in sentences]
+    # Pool repeated strings only when a small sample shows substantial reuse.
+    # Keep both vocabulary lifetime and size bounded; diverse documents use
+    # the ordinary path without building a second document-wide vocabulary.
+    sample = [_tokenize(sentence) for sentence in sentences[:32]]
+    sample_words = sum(map(len, sample))
+    share_words = n >= 64 and len({word for tokens in sample for word in tokens}) < sample_words / 2
+    tokenized = []
+    vocabulary: dict[str, str] = {}
+    for tokens in chain(sample, (_tokenize(sentence) for sentence in sentences[32:])):
+        if share_words:
+            if len(vocabulary) + len(tokens) <= 4096:
+                tokens = [vocabulary.setdefault(word, word) for word in tokens]
+            else:
+                tokens = [vocabulary.get(word, word) for word in tokens]
+        tokenized.append(tokens)
 
     # Compute IDF once for the entire document
     idf = _compute_idf_fast(n, tokenized)
@@ -268,14 +284,15 @@ def _select_mmr(
     selected = set(protected)
     if len(selected) >= k:
         return selected
-    pool = [index for _, index in scored if index not in selected][:256]
-    anchors = [index for _, index in scored if index in selected][:64]
+    pool = list(islice((index for _, index in scored if index not in selected), 256))
+    anchors = list(islice((index for _, index in scored if index in selected), 64))
     features = {
         index: set(_tokenize(sentences[index])) - (_STOPWORDS - {"no", "not"})
         for index in {*pool, *anchors}
     }
     maximum = max((score for score, _ in scored), default=1.0) or 1.0
-    salience = {index: score / maximum for score, index in scored}
+    pool_indices = set(pool)
+    salience = {index: score / maximum for score, index in scored if index in pool_indices}
     redundancy = dict.fromkeys(pool, 0.0)
 
     def update(anchor: int) -> None:
@@ -307,11 +324,26 @@ def _select_mmr(
     return selected
 
 
+def _protected_sentence_indices(
+    sentences: list[str], query_terms: set[str], *, distinguish: bool = True, preceding_context: bool = False,
+    protected_sentences: set[str] | None = None,
+) -> set[int]:
+    """Shared query and backward-reference protection for sentence/token passes."""
+    relevant = query_evidence_indices(sentences, query_terms, distinguish=distinguish)
+    if protected_sentences:
+        relevant.update(i for i, sentence in enumerate(sentences) if sentence in protected_sentences)
+    if relevant or preceding_context:
+        for index in range(len(sentences)):
+            if ((index == 0 and preceding_context) or index - 1 in relevant) and _BACKWARD_REFERENCE.match(sentences[index]):
+                relevant.add(index)
+    return relevant
+
+
 class TextCompressor:
     """Sentence-level text compression with TF-IDF ranking.
 
-    For content below ``min_sentences``, falls back to whitespace
-    normalisation only — summarising tiny documents throws away too much.
+    Content below ``min_sentences`` passes through unchanged; summarising
+    tiny documents throws away too much.
     ``keep_ratio`` applies across the entire document. An optional explicit
     ``max_sentences`` cap can limit selection; matching query evidence remains
     protected even when it exceeds that cap.
@@ -345,6 +377,7 @@ class TextCompressor:
         source_hint: str = "text",
         model: str = "gpt-4o",
         query_terms: set[str] | None = None,
+        protected_sentences: set[str] | None = None,
     ) -> CompressOutput:
         """Compress text via sentence-level TF-IDF ranking.
 
@@ -355,26 +388,14 @@ class TextCompressor:
             tokens = count_tokens(content, model)
             return CompressOutput(content, tokens, tokens, "text_compressor")
 
-        # Presentation whitespace normalisation (3 fast C-optimized passes)
-        collapsed = _WS_NORM.sub(" ", content)
-        collapsed = _NL_TRIPLE.sub("\n\n", collapsed)
-        collapsed = _WS_NL.sub("\n", collapsed)
-        collapsed = collapsed.strip()
-
-        # Sentence-level compression (only if enough sentences exist)
-        sentences = _split_sentences_cached(collapsed)
+        # Split the source directly: spaces and tabs inside retained evidence
+        # can be literal values, rather than expendable presentation layout.
+        sentences = _split_sentences_cached(content)
         n = len(sentences)
 
         if n < self.min_sentences:
-            # Not enough sentences to summarise — return whitespace-normalised
-            tokens_before = count_tokens(content, model)
-            tokens_after = count_tokens(collapsed, model)
-            return CompressOutput(
-                compressed=collapsed,
-                original_token_count=tokens_before,
-                compressed_token_count=tokens_after,
-                strategy="text_compressor",
-            )
+            tokens = count_tokens(content, model)
+            return CompressOutput(content, tokens, tokens, "text_compressor")
 
         # Score and rank sentences
         scored = _score_sentences(sentences)
@@ -392,11 +413,9 @@ class TextCompressor:
         # shared field name ("checksum") must not pin every record when the
         # query also names a specific batch. If no term distinguishes records,
         # conservatively retain all matches to the broad query.
-        evidence_terms = distinguishing_query_terms(sentences, query_terms or set())
-        relevant = {
-            i for i, sentence in enumerate(sentences)
-            if query_relevance(sentence, evidence_terms) > 0
-        }
+        relevant = _protected_sentence_indices(
+            sentences, query_terms or set(), protected_sentences=protected_sentences,
+        )
         if self.selection_strategy == "mmr":
             keep_indices = _select_mmr(sentences, scored, relevant, k)
         else:
@@ -405,6 +424,13 @@ class TextCompressor:
                 if len(keep_indices) >= k:
                     break
                 keep_indices.add(idx)
+
+        if len(keep_indices) == n:
+            tokens = count_tokens(content, model)
+            return CompressOutput(
+                content, tokens, tokens, "text_compressor",
+                metadata={"selection_strategy": self.selection_strategy},
+            )
 
         # Mark each gap where it occurred. A single trailing summary makes
         # unrelated surviving passages appear adjacent in the source.

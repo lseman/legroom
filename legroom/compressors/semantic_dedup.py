@@ -20,9 +20,13 @@ Performance optimizations:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
+import re
 from collections import OrderedDict
-from typing import Any, ClassVar, Protocol, TypedDict
+from threading import RLock
+from typing import Any, ClassVar, NotRequired, Protocol, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +46,9 @@ _MIN_SEMANTIC_DEDUP_BYTES = 150
 # Similarity threshold: cosine similarity above this triggers dedup.
 _DEFAULT_THRESHOLD = 0.85
 
-# Embedding cache — avoids re-embedding identical content.
-_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+# Per-instance embedding caches avoid re-embedding identical content.
 _EMBED_CACHE_MAX = 512
+_EMBED_BATCH_MAX = 32
 
 
 def _load_onnx_session(model_path: str):
@@ -64,6 +68,8 @@ def _load_onnx_session(model_path: str):
 class _EncodedInput(TypedDict):
     input_ids: list[int]
     attention_mask: list[int]
+    truncated: NotRequired[bool]
+    unknown_tokens: NotRequired[int]
 
 
 class _Tokenizer(Protocol):
@@ -77,12 +83,21 @@ class _HuggingFaceTokenizer:
         from tokenizers import Tokenizer
 
         self._tokenizer = Tokenizer.from_file(vocab_path)
+        model_config = json.loads(self._tokenizer.to_str())["model"]
+        unknown_token = model_config.get("unk_token")
+        self._unknown_token_id = (
+            self._tokenizer.token_to_id(unknown_token) if isinstance(unknown_token, str)
+            else model_config.get("unk_id")
+        )
 
     def encode(self, text: str, add_special_tokens: bool = True) -> _EncodedInput:
         encoded = self._tokenizer.encode(text, add_special_tokens=add_special_tokens)
         return {
             "input_ids": list(encoded.ids),
             "attention_mask": list(encoded.attention_mask),
+            "truncated": bool(encoded.overflowing),
+            "unknown_tokens": encoded.ids.count(self._unknown_token_id)
+            if self._unknown_token_id is not None else 0,
         }
 
 
@@ -117,7 +132,9 @@ class _SimpleTokenizer:
                         idx = int(parts[1]) if len(parts) > 1 else len(self._vocab)
                         self._vocab[token] = idx
         except (OSError, UnicodeError, ValueError) as exc:
-            logger.warning("Could not load semantic-dedup vocabulary %s: %s", vocab_path, exc)
+            raise ValueError("Could not load semantic-dedup vocabulary") from exc
+        if not self._vocab:
+            raise ValueError("Semantic-dedup vocabulary is empty")
         # Ensure special tokens are present
         for tok, idx in self.SPECIAL_TOKENS.items():
             if tok not in self._vocab:
@@ -131,8 +148,13 @@ class _SimpleTokenizer:
         if add_special_tokens:
             ids.append(101)  # [CLS]
             mask.append(1)
+        unknown_tokens = 0
         for w in words:
-            # Basic word-piece: try exact match, then character-level
+            # This fallback supports whole vocabulary tokens only. Unknown
+            # words must not silently become evidence for equivalence.
+            if w not in self._vocab or w == "[unk]":
+                unknown_tokens += 1
+            # Use the vocabulary token or record an unknown token.
             token_id = self._vocab.get(w, self._vocab.get("[UNK]", 100))
             ids.append(token_id)
             mask.append(1)
@@ -141,12 +163,14 @@ class _SimpleTokenizer:
             mask.append(1)
         # Pad to fixed length (256 for MiniLM)
         max_len = 256
+        truncated = len(ids) > max_len
         ids = ids[:max_len]
         mask = mask[:max_len]
         pad_count = max(0, max_len - len(ids))
         ids.extend([0] * pad_count)
         mask.extend([0] * pad_count)
-        return {"input_ids": ids, "attention_mask": mask}
+        return {"input_ids": ids, "attention_mask": mask, "truncated": truncated,
+                "unknown_tokens": unknown_tokens}
 
 
 # ---------------------------------------------------------------------------
@@ -154,16 +178,49 @@ class _SimpleTokenizer:
 # ---------------------------------------------------------------------------
 
 
+_NEGATION_RE = re.compile(r"\b(?:no|not|never|without|cannot|neither|nor)\b|\b\w+n['\u2019]t\b", re.IGNORECASE)
+
+
+def _semantic_evidence(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Conservative veto signals, not a proof of semantic equivalence."""
+    numeric = tuple(token for token in text.split() if any(char.isdigit() for char in token))
+    negation = tuple(match.group().casefold().replace("\u2019", "'") for match in _NEGATION_RE.finditer(text))
+    return numeric, negation
+
+
+class _LexicalIndex:
+    """Exact candidate index for the existing word-set Jaccard cutoff."""
+
+    def __init__(self) -> None:
+        self._lengths: dict[int, int] = {}
+        self._postings: dict[str, list[int]] = {}
+
+    def add(self, index: int, words: set[str]) -> None:
+        self._lengths[index] = len(words)
+        for word in words:
+            self._postings.setdefault(word, []).append(index)
+
+    def candidates(self, words: set[str], threshold: float) -> list[int]:
+        cutoff = threshold ** 2
+        if cutoff == 0:
+            return [index for index, size in self._lengths.items() if size]
+        intersections: dict[int, int] = {}
+        for word in words:
+            for index in self._postings.get(word, ()):
+                intersections[index] = intersections.get(index, 0) + 1
+        # Message order preserves the scan's first-match tie breaking.
+        return sorted(index for index, shared in intersections.items()
+                      if shared / (len(words) + self._lengths[index] - shared) >= cutoff)
+
+
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two vectors."""
-    if not a or not b:
+    if not a or len(a) != len(b) or not all(math.isfinite(x) for vector in (a, b) for x in vector):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    if norm_a == 0 or norm_b == 0:
+    norm_a, norm_b = math.hypot(*a), math.hypot(*b)
+    if not norm_a or not norm_b or not math.isfinite(norm_a) or not math.isfinite(norm_b):
         return 0.0
-    return dot / (norm_a * norm_b)
+    return math.fsum((x / norm_a) * (y / norm_b) for x, y in zip(a, b, strict=True))
 
 
 def _batch_cosine_similarity(query: list[float], candidates: list[list[float]]) -> list[float]:
@@ -195,6 +252,41 @@ def _batch_cosine_similarity(query: list[float], candidates: list[list[float]]) 
         return [_cosine_similarity(query, c) for c in candidates]
 
 
+def _embedding_inputs(session, input_ids, attention_mask) -> dict[str, Any]:
+    """Match the loaded ONNX input contract for single-sequence embeddings."""
+    import numpy as np
+
+    values = {"input_ids": input_ids, "attention_mask": attention_mask}
+    inspect_inputs = getattr(session, "get_inputs", None)
+    if not callable(inspect_inputs):
+        return values
+    names = {item.name for item in inspect_inputs()}
+    if "input_ids" not in names or names - {"input_ids", "attention_mask", "token_type_ids"}:
+        raise ValueError("unsupported semantic embedding input contract")
+    if "token_type_ids" in names:
+        values["token_type_ids"] = np.zeros_like(input_ids)
+    return {name: values[name] for name in names}
+
+
+def _checked_embeddings(outputs, batch_size: int, sequence_length: int, attention_mask) -> list[list[float] | None]:
+    """Validate token states and apply MiniLM's attention-mask mean pooling."""
+    import numpy as np
+
+    states = np.asarray(outputs[0])
+    if (states.ndim != 3 or states.shape[:2] != (batch_size, sequence_length)
+            or states.shape[2] == 0 or states.dtype.kind not in "fiu"):
+        raise ValueError("invalid semantic embedding output shape or dtype")
+    mask = np.asarray(attention_mask, dtype=bool)
+    if mask.shape != (batch_size, sequence_length):
+        raise ValueError("invalid semantic attention mask shape")
+    valid_rows = (np.isfinite(states).all(axis=2) | ~mask).all(axis=1) & mask.any(axis=1)
+    pooled = np.sum(np.where(mask[:, :, None], states, 0), axis=1, dtype=np.float64)
+    pooled /= np.maximum(mask.sum(axis=1), 1)[:, None]
+    # Cosine similarity normalizes the pooled sentence vectors when comparing.
+    return [row.tolist() if valid and np.isfinite(row).all() else None
+            for row, valid in zip(pooled, valid_rows, strict=True)]
+
+
 def _embed_text(
     text: str,
     session,
@@ -209,7 +301,7 @@ def _embed_text(
     if not text or not text.strip():
         return None
 
-    cache_key = hashlib.md5(text.encode()).hexdigest()[:16]
+    cache_key = hashlib.sha256(text.encode()).hexdigest()
     cached = cache.get(cache_key)
     if cached is not None:
         cache.move_to_end(cache_key)
@@ -217,6 +309,8 @@ def _embed_text(
 
     try:
         encoded = tokenizer.encode(text, add_special_tokens=True)
+        if encoded.get("truncated", False) or encoded.get("unknown_tokens", 0):
+            return None
         import numpy as np
 
         input_ids = np.array([encoded["input_ids"]], dtype=np.int64)
@@ -224,15 +318,12 @@ def _embed_text(
 
         outputs = session.run(
             None,
-            {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-            },
+            _embedding_inputs(session, input_ids, attention_mask),
         )
 
-        # Use [CLS] token embedding (first token of last hidden state)
-        # outputs[0] shape: (1, seq_len, hidden_dim)
-        embedding = outputs[0][0][0].tolist()
+        embedding = _checked_embeddings(outputs, 1, input_ids.shape[1], attention_mask)[0]
+        if embedding is None:
+            return None
 
         if len(cache) >= _EMBED_CACHE_MAX:
             cache.pop(next(iter(cache)))
@@ -244,6 +335,32 @@ def _embed_text(
 
 
 def _embed_batch(
+    texts: list[str],
+    session,
+    tokenizer,
+    cache: OrderedDict[str, list[float]],
+) -> list[list[float] | None]:
+    """Embed each distinct text once, in bounded batches, preserving input order.
+
+    Exact text keys prevent hash collisions during request-local coalescing.
+    Results are scattered directly, so cache eviction cannot lose an earlier
+    result when a request contains more distinct texts than the LRU holds.
+    """
+    positions: dict[str, list[int]] = {}
+    for index, text in enumerate(texts):
+        positions.setdefault(text, []).append(index)
+    unique = list(positions)
+    results: list[list[float] | None] = [None] * len(texts)
+    for start in range(0, len(unique), _EMBED_BATCH_MAX):
+        batch = unique[start:start + _EMBED_BATCH_MAX]
+        embeddings = _embed_batch_unique(batch, session, tokenizer, cache)
+        for text, embedding in zip(batch, embeddings, strict=True):
+            for index in positions[text]:
+                results[index] = embedding
+    return results
+
+
+def _embed_batch_unique(
     texts: list[str],
     session,
     tokenizer,
@@ -267,7 +384,7 @@ def _embed_batch(
         if not text or not text.strip():
             results[i] = None
             continue
-        cache_key = hashlib.md5(text.encode()).hexdigest()[:16]
+        cache_key = hashlib.sha256(text.encode()).hexdigest()
         cached = cache.get(cache_key)
         if cached is not None:
             cache.move_to_end(cache_key)
@@ -283,6 +400,17 @@ def _embed_batch(
     try:
         # Batch encode
         encoded_batch = [tokenizer.encode(t, add_special_tokens=True) for t in uncached_texts]
+
+        # A prefix embedding cannot establish similarity of the whole message.
+        # Leave truncated texts unchanged, while still embedding complete peers.
+        complete = [(index, text, encoded) for index, text, encoded in
+                    zip(uncached_indices, uncached_texts, encoded_batch, strict=True)
+                    if not encoded.get("truncated", False) and not encoded.get("unknown_tokens", 0)]
+        if not complete:
+            return results
+        uncached_indices = [item[0] for item in complete]
+        uncached_texts = [item[1] for item in complete]
+        encoded_batch = [item[2] for item in complete]
 
         # Pad to max length in batch
         max_len = max(len(e["input_ids"]) for e in encoded_batch)
@@ -302,16 +430,17 @@ def _embed_batch(
 
         outputs = session.run(
             None,
-            {
-                "input_ids": input_ids_arr,
-                "attention_mask": attention_mask_arr,
-            },
+            _embedding_inputs(session, input_ids_arr, attention_mask_arr),
         )
 
-        # Extract [CLS] embeddings and update cache
+        # Validate the whole shape before caching any vector. Invalid rows
+        # preserve their messages without discarding valid peers in the batch.
+        embeddings = _checked_embeddings(outputs, len(uncached_indices), max_len, attention_mask_arr)
         for idx_pos, orig_idx in enumerate(uncached_indices):
-            embedding = outputs[0][idx_pos][0].tolist()
-            cache_key = hashlib.md5(uncached_texts[idx_pos].encode()).hexdigest()[:16]
+            embedding = embeddings[idx_pos]
+            if embedding is None:
+                continue
+            cache_key = hashlib.sha256(uncached_texts[idx_pos].encode()).hexdigest()
             if len(cache) >= _EMBED_CACHE_MAX:
                 cache.pop(next(iter(cache)))
             cache[cache_key] = embedding
@@ -370,6 +499,15 @@ class SemanticDedup:
         min_bytes: int = _MIN_SEMANTIC_DEDUP_BYTES,
         protect_recent: int = 0,
     ) -> None:
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not 0 <= threshold <= 1):
+            raise ValueError("threshold must be a finite number in [0, 1]")
+        for name, value in (("min_bytes", min_bytes), ("protect_recent", protect_recent)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        self._embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._embedding_lock = RLock()
+        self._load_lock = RLock()
         self._threshold = threshold
         self._min_bytes = min_bytes
         self._protect_recent = protect_recent
@@ -384,12 +522,17 @@ class SemanticDedup:
         self._load_error: str | None = None
 
     def _ensure_loaded(self) -> bool:
-        """Load the ONNX model and tokenizer (once). Returns True on success."""
-        if self._loaded:
-            return self._load_error is None
+        """Publish a complete model/tokenizer pair once, including on failure."""
+        with self._load_lock:
+            if self._loaded:
+                return self._load_error is None
+            available = self._load_resources()
+            # Readiness is published only after resources or error are final.
+            self._loaded = True
+            return available
 
-        self._loaded = True
-
+    def _load_resources(self) -> bool:
+        """Load resources while holding the instance initialization lock."""
         # Check onnxruntime is available
         try:
             import onnxruntime  # noqa: F401
@@ -410,9 +553,13 @@ class SemanticDedup:
             except Exception as exc:  # noqa: BLE001 - tokenizer uses custom exceptions
                 logger.debug("HuggingFace tokenizer unavailable; using fallback: %s", exc)
 
-        # Fallback: try simple tokenizer
+        # An unreadable/partial vocabulary cannot support similarity decisions.
         if session is not None:
-            tokenizer = _SimpleTokenizer(self._vocab_path)
+            try:
+                tokenizer = _SimpleTokenizer(self._vocab_path)
+            except ValueError:
+                self._load_error = "Could not load semantic-dedup vocabulary"
+                return False
             self._session = session
             self._tokenizer = tokenizer
             return True
@@ -434,40 +581,33 @@ class SemanticDedup:
         with a pointer.
 
         Optimizations:
-        - Jaccard word-set pre-filter: skip ONNX inference when word
-          overlap is too low to possibly reach the similarity threshold.
-        - Batch ONNX inferences: compute all embeddings in one model call.
+        - Jaccard word-set pre-filter: skip low-overlap similarity comparisons.
+        - Batch ONNX inference: coalesce exact text and bound each batch.
         - Vectorized cosine similarity via numpy.
 
         Returns a SemanticDedupResult with the modified messages and stats.
         """
-        if not self._ensure_loaded():
-            logger.debug(f"SemanticDedup skipped: {self._load_error}")
-            return SemanticDedupResult(
-                messages=messages,
-                dedup_count=0,
-                tokens_saved=0,
-                warnings=[f"SemanticDedup skipped: {self._load_error}"],
-            )
-
         if len(messages) < 2:
             return SemanticDedupResult(messages=messages, dedup_count=0, tokens_saved=0)
 
         # Count tokens before
-        from ..analysis.tokenizer import count_tokens_messages
+        from ..analysis.tokenizer import count_tokens, count_tokens_messages
+        from ..runtime.risk_policy import RiskPolicy
 
         tokens_before = count_tokens_messages(messages, model)
 
         # Determine which messages to check (skip recent ones)
         n = len(messages)
         check_stop = max(0, n - self._protect_recent)
+        protected = set(RiskPolicy().assess_mappings(messages).protected_indices)
 
         # Phase 1: Collect eligible messages and compute Jaccard pre-filters.
-        # Jaccard similarity is a cheap proxy — if word overlap is below
-        # a fraction of the threshold, cosine similarity can't possibly
-        # exceed the threshold (proven bound for unit-normalized vectors).
+        # Word overlap is a heuristic pre-filter, not a bound on learned
+        # embedding similarity. Low-overlap paraphrases may be missed.
         eligible: list[tuple[int, str, set[str]]] = []
         for i in range(check_stop):
+            if i in protected:
+                continue
             msg = messages[i]
             content = msg.get("content", "")
             if not isinstance(content, str) or not content.strip():
@@ -478,22 +618,39 @@ class SemanticDedup:
             words = set(content.lower().split())
             eligible.append((i, content, words))
 
-        if not eligible:
-            tokens_after = count_tokens_messages(messages, model)
+        if len(eligible) < 2:
+            return SemanticDedupResult(messages=messages)
+
+        if not self._ensure_loaded():
+            logger.debug(f"SemanticDedup skipped: {self._load_error}")
             return SemanticDedupResult(
                 messages=messages,
                 dedup_count=0,
-                tokens_saved=tokens_before - tokens_after,
+                tokens_saved=0,
+                warnings=[f"SemanticDedup skipped: {self._load_error}"],
             )
 
-        # Phase 2: Batch-embed all eligible texts in one ONNX call.
+        # Phase 2: Embed distinct eligible texts in bounded ONNX batches.
         eligible_texts = [item[1] for item in eligible]
-        embeddings = _embed_batch(eligible_texts, self._session, self._tokenizer, _embedding_cache)
+        evidence = {index: _semantic_evidence(text) for index, text, _ in eligible}
+        # The tokenizer and loaded model define the embedding space. Sharing
+        # entries across instances can silently change similarity decisions.
+        # Serialize LRU reads/mutations for concurrent requests on this instance.
+        with self._embedding_lock:
+            embeddings = _embed_batch(
+                eligible_texts, self._session, self._tokenizer, self._embedding_cache,
+            )
 
         # Phase 3: Compare each message against known messages with
         # Jaccard pre-filter + vectorized cosine similarity.
         # known: index → (embedding, content, word_set)
         known: dict[int, tuple[list[float], str, set[str]]] = {}
+        lexical_index = _LexicalIndex()
+
+        def remember(index: int, vector: list[float], text: str, terms: set[str]) -> None:
+            known[index] = (vector, text, terms)
+            lexical_index.add(index, terms)
+
         result = list(messages)  # shallow copy of message refs
         dedup_count = 0
 
@@ -502,36 +659,31 @@ class SemanticDedup:
             if embedding is None:
                 continue
 
-            # Jaccard pre-filter: skip ONNX comparison when word overlap
-            # is too small to possibly reach the similarity threshold.
+            # Jaccard pre-filter: conservatively skip low-overlap pairs.
+            # Embedding similarity alone does not establish equivalence.
             best_sim = 0.0
             best_idx = -1
-            for j, (prev_embed, _prev_content, prev_words) in known.items():
-                # Quick Jaccard check
-                if not prev_words:
+            for j in lexical_index.candidates(words, self._threshold):
+                if evidence[msg_idx] != evidence[j]:
                     continue
-                intersection = len(words & prev_words)
-                union = len(words | prev_words)
-                jaccard = intersection / union if union > 0 else 0.0
-                # Cosine similarity of unit vectors is bounded by
-                # sqrt(Jaccard) in the worst case — use a conservative
-                # bound: if jaccard < threshold², skip.
-                if jaccard < self._threshold**2:
-                    continue
-                # Full cosine similarity (vectorized)
+                prev_embed = known[j][0]
                 sim = _cosine_similarity(embedding, prev_embed)
                 if sim > best_sim:
                     best_sim = sim
                     best_idx = j
 
-            content_bytes = len(content.encode("utf-8"))
             if best_sim >= self._threshold and best_idx >= 0:
                 # Replace with pointer
                 pointer = (
                     f"[semantically equivalent to block {best_idx} — "
-                    f"{content_bytes} chars omitted, "
+                    f"{len(content)} chars omitted, "
                     f"similarity={best_sim:.2f}]"
                 )
+                if count_tokens(pointer, model) >= count_tokens(content, model):
+                    # Similarity does not make an unprofitable pointer useful.
+                    # Keep this exact message available as a future anchor.
+                    remember(msg_idx, embedding, content, words)
+                    continue
                 result[msg_idx] = {**messages[msg_idx], "content": pointer}
                 dedup_count += 1
                 logger.debug(
@@ -539,9 +691,11 @@ class SemanticDedup:
                 )
             else:
                 # Store this message for future comparison
-                known[msg_idx] = (embedding, content, words)
+                remember(msg_idx, embedding, content, words)
 
         tokens_after = count_tokens_messages(result, model)
+        if tokens_after >= tokens_before:
+            return SemanticDedupResult(messages=messages)
 
         return SemanticDedupResult(
             messages=result,

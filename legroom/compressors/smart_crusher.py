@@ -19,12 +19,26 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from math import copysign
 from typing import Any
 
 from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .adaptive_sizer import compute_optimal_k
 from .compressor_registry import CompressOutput
+
+
+def _same_record_value(left: Any, right: Any) -> bool:
+    """Compare parsed JSON values without reserializing repeated constants."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float) and left == 0 and right == 0:
+        return copysign(1.0, left) == copysign(1.0, right)
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_record_value(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_record_value(a, b) for a, b in zip(left, right, strict=True))
+    return bool(left == right)
 
 
 def _exact_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -112,11 +126,13 @@ class SmartCrusher:
             data = json.loads(content, object_pairs_hook=_exact_json_object, parse_float=_exact_json_float, parse_constant=_reject_json_constant)
             if isinstance(data, list):
                 tokens_before = count_tokens(content, model)
-                baseline = json.dumps(data, separators=(",", ":"))
-                baseline_tokens = count_tokens(baseline, model)
                 crushed = self._crush_array(data, {}, query_terms or set(), model)
-                compressed = json.dumps(crushed, separators=(",", ":"))
+                compressed = json.dumps(crushed, ensure_ascii=False, separators=(",", ":"))
                 tokens_after = count_tokens(compressed, model)
+                # Do not hold a serialized source copy while selecting matrices.
+                baseline = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                baseline.encode("utf-8")  # Invalid Unicode remains a source-preserving no-op.
+                baseline_tokens = count_tokens(baseline, model)
                 # Never inflate: if crushing did not beat the compact
                 # baseline, fall back to it (whitespace canonicalization
                 # may still save tokens).
@@ -130,7 +146,7 @@ class SmartCrusher:
                     compressed_token_count=tokens_after,
                     strategy="smart_crusher",
                 )
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, UnicodeError):
             pass
         return CompressOutput(
             compressed=content,
@@ -267,8 +283,8 @@ class SmartCrusher:
         def flush() -> None:
             if len(group) >= self.config.min_group_size:
                 candidate = self._summarize_group(group)
-                encoded = json.dumps(candidate, separators=(",", ":"))
-                original = json.dumps(group, separators=(",", ":"))
+                encoded = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+                original = json.dumps(group, ensure_ascii=False, separators=(",", ":"))
                 if count_tokens(encoded, model) < count_tokens(original, model):
                     result.append(candidate)
                 else:
@@ -648,16 +664,10 @@ class SmartCrusher:
 
         varying = []
         for key in all_keys:
-            values = set()
-            for item in items:
-                if key in item:
-                    val = item[key]
-                    values.add(
-                        json.dumps(val, sort_keys=True, separators=(",", ":"))
-                    )
-                    if len(values) > 1:
-                        varying.append(key)
-                        break
+            values = (item[key] for item in items if key in item)
+            first = next(values)
+            if any(not _same_record_value(first, value) for value in values):
+                varying.append(key)
 
         return varying
 

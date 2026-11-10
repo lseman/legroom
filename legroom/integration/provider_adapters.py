@@ -10,6 +10,13 @@ from ..runtime.ir import Conversation
 ProviderName = Literal["openai_chat", "openai_responses"]
 
 
+def is_responses_message(item: dict[str, Any]) -> bool:
+    """Recognize editable messages without interpreting opaque provider fields."""
+    role = item.get("role")
+    return (item.get("type", "message") == "message" and isinstance(role, str)
+            and role in {"system", "developer", "user", "assistant"} and "content" in item)
+
+
 @dataclass(frozen=True)
 class AdaptedConversation:
     provider: ProviderName
@@ -75,12 +82,21 @@ class OpenAIResponsesAdapter:
         indices = tuple(
             index
             for index, item in enumerate(native)
-            if item.get("type", "message") == "message"
-            and item.get("role") in {"system", "developer", "user", "assistant"}
-            and "content" in item
+            if is_responses_message(item)
+            or (isinstance(item.get("type"), str) and item["type"] in {"function_call", "function_call_output"})
         )
         if cache_mode and indices:
-            indices = indices[-1:]
+            last = indices[-1]
+            indices = (last,)
+            # Include immutable call metadata when the editable tail is a tool
+            # output, so fresh Read detection still has its file/range context.
+            if native[last].get("type") == "function_call_output":
+                call_id = native[last].get("call_id")
+                match = next((index for index in range(last - 1, -1, -1)
+                              if native[index].get("type") == "function_call"
+                              and native[index].get("call_id") == call_id), None)
+                if match is not None:
+                    indices = (match, last)
         selected = [native[index] for index in indices]
         return AdaptedConversation(
             "openai_responses", Conversation.from_mappings(selected), "input", indices

@@ -21,7 +21,7 @@ from legroom.proxy.proxy_state import ProxyState
 from legroom.runtime.pipeline import TransformPipeline
 
 
-def test_responses_view_only_selects_message_items():
+def test_responses_view_selects_native_tool_items_but_preserves_unknown_items():
     function_call = {
         "type": "function_call",
         "call_id": "call_1",
@@ -34,15 +34,17 @@ def test_responses_view_only_selects_message_items():
         "output": "result",
     }
     message = {"type": "message", "role": "user", "content": "continue"}
-    body = {"input": [function_call, function_output, message]}
+    opaque = {"type": "reasoning", "encrypted_content": "opaque source"}
+    body = {"input": [opaque, function_call, function_output, message]}
 
     view = compression_view("/v1/responses", body, "token")
     assert view is not None
-    assert view.messages == [message]
-    assert view.apply(body, [{**message, "content": "short"}])
+    assert view.messages == [function_call, function_output, message]
+    assert view.apply(body, [function_call, {**function_output, "output": "short result"}, {**message, "content": "short"}])
     assert body["input"] == [
+        opaque,
         function_call,
-        function_output,
+        {**function_output, "output": "short result"},
         {**message, "content": "short"},
     ]
 

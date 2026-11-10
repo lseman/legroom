@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 
 from legroom.analysis.query_relevance import extract_query_terms
 from legroom.compressors.content_router import ContentRouter
@@ -126,12 +127,18 @@ def test_omission_markers_show_each_source_gap(monkeypatch):
         "\n".join(sentences),
     )
     assert result.compressed.splitlines() == [
-        "[~4 sentences omitted]", sentences[4],
-        "[~10 sentences omitted]", sentences[15],
-        "[~9 sentences omitted]", sentences[25],
-        "[~4 sentences omitted]",
+        "[4 sentences omitted]", sentences[4],
+        "[10 sentences omitted]", sentences[15],
+        "[9 sentences omitted]", sentences[25],
+        "[4 sentences omitted]",
     ]
     assert result.tokens_saved > 0
+    from legroom.analysis.tokenizer import count_tokens
+
+    previous_markers = result.compressed.replace("[4 sentences", "[~4 sentences").replace(
+        "[10 sentences", "[~10 sentences",
+    ).replace("[9 sentences", "[~9 sentences")
+    assert count_tokens(result.compressed) == count_tokens(previous_markers) - 4
 
 
 def test_no_gap_marker_between_adjacent_retained_sentences(monkeypatch):
@@ -148,7 +155,7 @@ def test_no_gap_marker_between_adjacent_retained_sentences(monkeypatch):
         "\n".join(sentences),
     )
     assert result.compressed.splitlines() == [
-        sentences[0], sentences[1], "[~18 sentences omitted]",
+        sentences[0], sentences[1], "[18 sentences omitted]",
     ]
 
 
@@ -158,7 +165,7 @@ def test_default_retention_ratio_scales_past_fifty_sentences():
         for index in range(1000)
     ]
     result = TextCompressor(keep_ratio=0.5).compress("\n".join(sentences))
-    retained = [line for line in result.compressed.splitlines() if not line.startswith("[~")]
+    retained = [line for line in result.compressed.splitlines() if not re.fullmatch(r"\[\d+ sentences omitted\]", line)]
     assert len(retained) == 500
     assert set(retained).issubset(sentences)
     assert result.tokens_saved > 0
@@ -177,7 +184,7 @@ def test_explicit_sentence_cap_still_limits_selection():
         for index in range(200)
     )
     result = TextCompressor(keep_ratio=1.0, max_sentences=10).compress(content)
-    retained = [line for line in result.compressed.splitlines() if not line.startswith("[~")]
+    retained = [line for line in result.compressed.splitlines() if not re.fullmatch(r"\[\d+ sentences omitted\]", line)]
     assert len(retained) == 10
     assert result.tokens_saved > 0
 
@@ -188,7 +195,7 @@ def test_explicit_cap_can_be_lower_than_tiny_document_threshold():
         for index in range(20)
     )
     result = TextCompressor(max_sentences=1).compress(content)
-    assert len([line for line in result.compressed.splitlines() if not line.startswith("[~")]) == 1
+    assert len([line for line in result.compressed.splitlines() if not re.fullmatch(r"\[\d+ sentences omitted\]", line)]) == 1
 
 
 def test_invalid_sentence_limits_rejected():
@@ -215,7 +222,7 @@ def test_mmr_recovers_distinct_constraint_in_same_sentence_budget():
     assert evidence not in baseline.compressed
     assert evidence in diverse.compressed
     for result in [baseline, diverse]:
-        assert len([line for line in result.compressed.splitlines() if not line.startswith('[~')]) == 2
+        assert len([line for line in result.compressed.splitlines() if not re.fullmatch(r"\[\d+ sentences omitted\]", line)]) == 2
     assert diverse.compressed_token_count <= baseline.compressed_token_count
     assert diverse.metadata['selection_strategy'] == 'mmr'
 
@@ -332,3 +339,237 @@ def test_unicode_sentence_boundaries_reach_full_pipeline_with_query_retention():
         assert evidence in result.messages[0]['content']
         assert result.messages[-1] == messages[-1]
         assert result.tokens_saved > 0
+
+
+def test_retained_query_evidence_preserves_literal_spaces_and_tabs():
+    evidence = 'Zephyr requires the literal value "north  zone\twest" exactly.'
+    content = _document() + "\n" + evidence
+    result = TextCompressor(min_sentences=1, max_sentences=1).compress(
+        content, query_terms={"zephyr"},
+    )
+    assert evidence in result.compressed
+    assert result.tokens_saved > 0
+
+
+def test_short_text_preserves_source_layout():
+    content = '\tLiteral key: "north  zone\twest".\n\n\n'
+    result = TextCompressor().compress(content)
+    assert result.compressed == content
+    assert result.tokens_saved == 0
+
+
+def test_all_retained_sentences_preserve_original_layout():
+    content = '\tZephyr has a literal "two  spaces".\r\n\r\n\tZephyr keeps\ttabs.\r\n'
+    result = TextCompressor(min_sentences=1, max_sentences=1).compress(
+        content, query_terms={"zephyr"},
+    )
+    assert result.compressed == content
+    assert result.tokens_saved == 0
+
+
+def test_pipeline_retains_query_value_whitespace():
+    from legroom import CompressConfig, compress
+
+    evidence = 'Zephyr requires the literal value "north  zone\twest" exactly.'
+    content = "\n".join([
+        *[f"Routine background archive processing completes normally for batch {i}." for i in range(60)],
+        evidence,
+    ])
+    result = compress([
+        {"role": "tool", "tool_call_id": "archive", "content": content},
+        {"role": "user", "content": "What does Zephyr require?"},
+    ], config=CompressConfig(protect_recent=0, ccr_enabled=False))
+    assert evidence in result.messages[0]["content"]
+    assert len(result.messages[0]["content"]) < len(content)
+
+
+def test_query_evidence_keeps_following_pronoun_constraints():
+    subject = 'Zephyr rollout is scheduled.'
+    constraint = 'It must never proceed without KEY_73 approval.'
+    continuation = 'Its approval expires after 17 minutes.'
+    unrelated = 'Orion rollout requires a separate unrelated review.'
+    content = _document() + '\n' + ' '.join([subject, constraint, continuation, unrelated])
+    for strategy in ('tfidf', 'mmr'):
+        result = TextCompressor(min_sentences=1, max_sentences=1, selection_strategy=strategy).compress(
+            content, query_terms={'zephyr'},
+        )
+        assert subject in result.compressed
+        assert constraint in result.compressed
+        assert continuation in result.compressed
+        assert unrelated not in result.compressed
+        assert result.tokens_saved > 0
+
+
+def test_pronoun_constraint_retention_reaches_pipeline():
+    from legroom import CompressConfig, compress
+
+    constraint = 'It must never proceed without KEY_73 approval.'
+    source = '\n'.join([
+        *[f'Routine background checkpoint {i} completed without changes.' for i in range(40)],
+        f'Zephyr rollout is scheduled. {constraint}',
+    ])
+    result = compress([
+        {'role': 'assistant', 'content': source}, {'role': 'user', 'content': 'Zephyr'},
+    ], config=CompressConfig(
+        protect_recent=0, text_keep_ratio=0.01, ccr_enabled=False,
+    ))
+    assert constraint in result.messages[0]['content']
+    assert result.tokens_saved > 0
+
+
+def test_pipeline_query_evidence_preserves_literal_escape_bytes_in_native_and_scalar_text():
+    from legroom import CompressConfig, compress
+
+    evidence = 'Zephyr literal is \x1b[31mTOKEN_73\x1b[0m exactly.'
+    source = '\n'.join([
+        *[f'Routine checkpoint {i} completed normally.' for i in range(40)], evidence,
+    ])
+    for native in (False, True):
+        body = [{'type': 'output_text', 'text': source}] if native else source
+        messages = [{'role': 'assistant', 'content': body}, {'role': 'user', 'content': 'Find Zephyr literal.'}]
+        result = compress(messages, config=CompressConfig(protect_recent=0, ccr_enabled=False))
+        output = result.messages[0]['content'][0]['text'] if native else result.messages[0]['content']
+        assert evidence in output
+        assert result.tokens_saved > 0
+        assert result.messages[-1] == messages[-1]
+
+
+def test_explicit_protection_preserves_escape_bytes_without_query_terms():
+    from legroom.runtime.pipeline import CompressPhase
+
+    evidence = 'Literal value is \x1b[31mTOKEN_73\x1b[0m exactly.'
+    source = 'Routine background discussion continues.\n' * 40 + evidence
+    result = CompressPhase()._compress_single(
+        {'role': 'assistant', 'content': source}, set(), 'gpt-4o', protected_sentences={evidence},
+    )
+    assert evidence in result['content']
+    assert len(result['content']) < len(source)
+
+
+def test_explicit_protection_retains_backward_reference_chain():
+    from legroom.compressors.text_compressor import TextCompressor
+
+    anchor = 'Zephyr replica is configured for disaster recovery.'
+    chain = ['It remains read-only.', 'Its key rotation requires operator approval.']
+    source = '\n'.join([anchor, *chain, *[
+        f'Routine checkpoint {i} completed with ordinary background details.' for i in range(40)
+    ]])
+    for strategy in ('tfidf', 'mmr'):
+        result = TextCompressor(keep_ratio=0.01, max_sentences=1, selection_strategy=strategy).compress(
+            source, protected_sentences={anchor},
+        )
+        assert anchor in result.compressed
+        assert all(sentence in result.compressed for sentence in chain)
+        assert result.tokens_saved > 0
+
+
+def test_native_blocks_keep_explicit_protection_and_adjacent_reference_chain():
+    from legroom.runtime.pipeline import CompressPhase
+
+    anchor = 'Replica is ready.'
+    continuation = 'It stays read-only. Its key stays unchanged.'
+    background = '\n'.join(f'Routine checkpoint {i} completed with ordinary background details.' for i in range(40))
+    for block_type in ('text', 'input_text', 'output_text'):
+        for query_terms in (set(), {'unrelated'}):
+            message = {'role': 'assistant', 'content': [
+                {'type': block_type, 'text': background + '\n' + anchor},
+                {'type': block_type, 'text': continuation + '\n' + background},
+            ]}
+            phase = CompressPhase(text_keep_ratio=0.01)
+            phase._router._text_compressor.max_sentences = 1
+            result = phase._compress_single(
+                message, query_terms, 'gpt-4o', protected_sentences={anchor},
+            )
+            assert anchor in result['content'][0]['text']
+            assert continuation in result['content'][1]['text'].replace('\n', ' ')
+            assert sum(len(block['text']) for block in result['content']) < sum(
+                len(block['text']) for block in message['content']
+            )
+            assert [block['type'] for block in result['content']] == [block_type, block_type]
+
+
+def test_final_routing_cannot_drop_explicit_protection_or_its_reference_chain(monkeypatch):
+    from legroom.compressors.compressor_registry import CompressOutput
+    from legroom.runtime import pipeline
+
+    anchor = 'Replica is ready.'
+    continuation = 'It stays read-only.'
+    source = anchor + '\n' + continuation + '\n' + 'Routine background text. ' * 60
+    for drop_anchor in (False, True):
+        phase = pipeline.CompressPhase()
+        routed = 'Routine replacement.' if drop_anchor else anchor
+        monkeypatch.setattr(phase._router, 'compress', lambda *args, routed=routed, **kwargs: CompressOutput(
+            routed, 1000, 10, 'test_router', content_type='json',
+        ))
+        result = phase._compress_single(
+            {'role': 'assistant', 'content': source}, set(), 'gpt-4o', protected_sentences={anchor},
+        )
+        assert result['content'] == source
+
+
+def test_embedded_json_rewrite_cannot_remove_protected_source_text(monkeypatch):
+    from legroom.runtime import pipeline
+
+    anchor = 'Replica evidence is {"replica": "B", "mode": "read-only"}.'
+    source = anchor + '\n' + 'Routine background discussion continues.\n' * 60
+    monkeypatch.setattr(pipeline, 'route_embedded_json', lambda content, dispatch: content.replace('read-only', 'unknown'))
+    result = pipeline.CompressPhase()._compress_single(
+        {'role': 'assistant', 'content': source}, set(), 'gpt-4o', protected_sentences={anchor},
+    )
+    assert result['content'] == source
+
+
+def test_frequent_requested_identifier_retains_all_evidence_despite_rare_distractor():
+    from legroom.analysis.query_relevance import extract_query_terms
+    from legroom.compressors.text_compressor import TextCompressor
+
+    evidence = [f'batch079 observation {index} requires operator approval.' for index in range(8)]
+    source = '\n'.join([*evidence, 'Unrelated errors were observed elsewhere.', 'Background discussion continues.'])
+    result = TextCompressor(keep_ratio=0.01, max_sentences=1).compress(
+        source, query_terms=extract_query_terms('Summarize batch079 errors'),
+    )
+    assert all(sentence in result.compressed for sentence in evidence)
+
+
+def test_bounded_word_sharing_preserves_exact_scoring_and_tie_order():
+    import random
+
+    from legroom.compressors.text_compressor import _score_sentences, _tokenize
+
+    randomizer = random.Random(731)
+    for vocabulary in (['ordinary', 'shared', 'context', 'not', '東京'], [f'term{i}' for i in range(2000)]):
+        sentences = [' '.join(randomizer.choices(vocabulary, k=randomizer.randrange(1, 18))) for _ in range(120)]
+        tokens = [_tokenize(sentence) for sentence in sentences]
+        idf = _compute_idf_fast(len(sentences), tokens)
+        expected = []
+        for index, words in enumerate(tokens):
+            total = 0.0
+            for word in words:
+                total += idf[word]
+            position = 1 + 0.5 * (1 - index / 30) if index < 30 else 1.0
+            length = 0.5 + 0.1 * len(words) if len(words) < 5 else 1.0
+            expected.append((total / len(words) * position * length, index))
+        assert _score_sentences(sentences) == expected
+
+
+def test_discourse_prefixed_reference_chain_survives_tight_sentence_cap():
+    anchor = 'Zephyr is enabled.'
+    for prefix in ('However,', 'But', 'Nevertheless,', 'Therefore,', 'Instead,', 'Otherwise,'):
+        constraint = f'{prefix} it must remain read-only.'
+        consequence = 'Its key rotation requires operator approval.'
+        source = '\n'.join([anchor, constraint, consequence, 'Routine background discussion.\n' * 40])
+        for strategy in ('tfidf', 'mmr'):
+            result = TextCompressor(keep_ratio=0.01, max_sentences=1, selection_strategy=strategy).compress(
+                source, query_terms=extract_query_terms('Zephyr'),
+            )
+            assert anchor in result.compressed
+            assert constraint in result.compressed
+            assert consequence in result.compressed
+            assert result.tokens_saved > 0
+
+
+def test_discourse_word_without_backward_reference_does_not_extend_protection():
+    from legroom.compressors.text_compressor import _protected_sentence_indices
+
+    sentences = ['Zephyr is enabled.', 'However, Orion runs independently.', 'Its configuration differs.']
+    assert _protected_sentence_indices(sentences, {'zephyr'}) == {0}

@@ -28,6 +28,16 @@ from .yaml_compressor import YAMLCompressor
 logger = logging.getLogger(__name__)
 
 
+def _compression_cache_key(content: str, model: str, source_hint: str) -> str:
+    """Hash length-delimited fields without materializing a JSON content copy."""
+    digest = hashlib.sha256()
+    for field in (content, model, source_hint):
+        encoded = field.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 class CompressionCache:
     """Thread-safe LRU bounded by entries and UTF-8 key/value payload bytes.
 
@@ -156,6 +166,7 @@ class ContentRouter:
         source_hint: str = "unknown",
         model: str = "gpt-4o",
         query_terms: set[str] | None = None,
+        protected_sentences: set[str] | None = None,
     ) -> CompressOutput | None:
         """Compress content, routing to the best compressor.
 
@@ -171,10 +182,10 @@ class ContentRouter:
         # result may have been produced (or would be reused) under a
         # different query's relevance bias. This check happens before
         # content detection and JSON parsing to avoid wasted work.
-        content_hash = hashlib.sha256(json.dumps(
-            [content, model, source_hint], ensure_ascii=False, separators=(",", ":"),
-        ).encode()).hexdigest()
-        if not query_terms:
+        conditioned = bool(query_terms or protected_sentences)
+        content_hash = ""
+        if not conditioned:
+            content_hash = _compression_cache_key(content, model, source_hint)
             cached = self._cache.get(content_hash)
             if cached is not None:
                 cached_output = CompressOutput(**json.loads(cached))
@@ -192,7 +203,7 @@ class ContentRouter:
                     json_output = self._crusher.compress(content, source_hint, model, query_terms)
                     if json_output:
                         json_output.content_type = "json"
-                        if not query_terms:
+                        if not conditioned:
                             self._cache.put(content_hash, json.dumps(asdict(json_output), ensure_ascii=False))
                         return json_output
             except (json.JSONDecodeError, ValueError):
@@ -221,11 +232,11 @@ class ContentRouter:
         elif content_type == "git_diff":
             output = self._compress_git_diff(content, source_hint, model)
         else:
-            output = self._compress_text(content, source_hint, model, query_terms)
+            output = self._compress_text(content, source_hint, model, query_terms, protected_sentences)
 
         # Tag the output with the content type so callers can decide
         # whether the recursive JSON phase is still needed.
-        if output and not query_terms:
+        if output and not conditioned:
             output.content_type = content_type
             self._cache.put(content_hash, json.dumps(asdict(output), ensure_ascii=False))
         elif output:
@@ -318,17 +329,19 @@ class ContentRouter:
         return output
 
     def _compress_text(
-        self, content: str, source_hint: str, model: str, query_terms: set[str] | None = None
+        self, content: str, source_hint: str, model: str, query_terms: set[str] | None = None,
+        protected_sentences: set[str] | None = None,
     ) -> CompressOutput | None:
         """Compress plain text with quality-gated fallback:
         TF-IDF (lightweight) → LLM summarizer (deep) → ML token-retention (final pass)."""
         # Pass 1: TF-IDF sentence scoring (lightweight, no external deps)
-        tfidf_output = self._text_compressor.compress(content, source_hint, model, query_terms)
+        protection = {"protected_sentences": protected_sentences} if protected_sentences else {}
+        tfidf_output = self._text_compressor.compress(content, source_hint, model, query_terms, **protection)
         if tfidf_output:
             tfidf_output.content_type = "text"
 
         # Pass 2: LLM summarization (deep compression, quality-gated)
-        if self._llm_summarizer is not None and not query_terms:
+        if self._llm_summarizer is not None and not query_terms and not protected_sentences:
             llm_result = self._llm_summarizer.compress(
                 content,
                 model=model,
@@ -356,16 +369,24 @@ class ContentRouter:
 
         # Pass 3: ML token-retention (optional final pass)
         if self._ml_compressor is not None:
-            ml_output = self._ml_compressor.compress(output.compressed, source_hint, model, query_terms=query_terms)
-            if ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count:
+            ml_output = self._ml_compressor.compress(output.compressed, source_hint, model, query_terms=query_terms, **protection)
+            selected = ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count
+            ml_pass = {
+                "strategy": ml_output.strategy, "selected": selected,
+                "tokens_before": ml_output.original_token_count,
+                "tokens_after": ml_output.compressed_token_count,
+                "details": dict(ml_output.metadata),
+            }
+            if selected:
                 return CompressOutput(
                     compressed=ml_output.compressed,
                     original_token_count=output.original_token_count,
                     compressed_token_count=ml_output.compressed_token_count,
                     strategy=ml_output.strategy,
                     content_type="text",
-                    metadata={**ml_output.metadata, "precompression_strategy": output.strategy},
+                    metadata={**ml_output.metadata, "precompression_strategy": output.strategy, "ml_pass": ml_pass},
                 )
+            output.metadata = {**output.metadata, "ml_pass": ml_pass}
         return output
 
     def get_stats(self) -> dict[str, Any]:

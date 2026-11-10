@@ -10,7 +10,7 @@ This module canonicalizes the ``tools`` field in request bodies:
 
 1. **Key ordering** — all JSON keys sorted alphabetically at every nesting level
 2. **Whitespace** — compact formatting (no unnecessary spaces/newlines)
-3. **Numeric normalization** — ``1.0`` → ``1``, preserving non-integer floats
+3. **Value preservation** — numeric types, signed zero, and literal string values retained
 
 Usage::
 
@@ -29,7 +29,23 @@ same tool definitions, just with deterministic formatting.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
+
+
+class _NumberLiteral(str):
+    """A validated JSON number whose source spelling must remain exact."""
+
+
+def _dump_literal_json(value: Any) -> str:
+    if isinstance(value, _NumberLiteral):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(key, ensure_ascii=False) + ":" + _dump_literal_json(item)
+                              for key, item in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_dump_literal_json(item) for item in value) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 class ToolSchemaCanonicalizeResult:
@@ -48,7 +64,7 @@ class ToolSchemaCanonicalizer:
     """Canonicalizes tool schemas in request bodies.
 
     Applies the same canonicalization rules as JsonCanonicalizer:
-    sorted keys, compact formatting, numeric normalization.
+    sorted keys and compact formatting, preserving values and numeric types.
     """
 
     def canonicalize_body(
@@ -122,13 +138,6 @@ class ToolSchemaCanonicalizer:
             }
         elif isinstance(value, list):
             return [self._canonicalize_value(item) for item in value]
-        elif isinstance(value, float):
-            if value == int(value) and not (
-                value == float("inf") or value == float("-inf")
-                or value != value  # NaN check
-            ):
-                return int(value)
-            return value
         return value
 
     def canonicalize_json_string(self, json_str: str) -> str:
@@ -143,10 +152,27 @@ class ToolSchemaCanonicalizer:
         Returns:
             Canonicalized JSON string with sorted keys and compact format.
         """
-        try:
-            parsed = json.loads(json_str)
-        except (json.JSONDecodeError, ValueError):
-            return json_str
+        def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate object field")
+                result[key] = value
+            return result
 
-        canonical = self._canonicalize_value(parsed)
-        return json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
+        def number(token: str) -> _NumberLiteral:
+            if not math.isfinite(float(token)):
+                raise ValueError("non-finite number")
+            return _NumberLiteral(token)
+
+        def constant(token: str) -> Any:
+            raise ValueError("non-JSON numeric constant")
+
+        try:
+            parsed = json.loads(json_str, object_pairs_hook=fields, parse_int=_NumberLiteral,
+                                parse_float=number, parse_constant=constant)
+            canonical = _dump_literal_json(self._canonicalize_value(parsed))
+            canonical.encode("utf-8")
+            return canonical
+        except (ValueError, OverflowError, RecursionError):
+            return json_str

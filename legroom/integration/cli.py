@@ -4,10 +4,66 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 from .provider_cache import Backend, CacheMode, CachePricing
+
+
+def _load_conversation_json(content: str) -> Any:
+    """Reject ambiguous fields and numbers that cannot survive JSON round trips."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"nonstandard JSON constant: {value}")
+
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("JSON number exceeds finite floating-point range")
+        return number
+
+    return json.loads(content, object_pairs_hook=unique_object,
+                      parse_constant=reject_constant, parse_float=finite_float)
+
+
+def _atomic_write_output(filename: str, data: bytes) -> None:
+    """Replace a completed artifact without truncating an existing destination."""
+    requested = Path(filename)
+    try:
+        status = requested.stat()
+    except FileNotFoundError:
+        mode = None
+    else:
+        if not stat.S_ISREG(status.st_mode):
+            requested.write_bytes(data)
+            return
+        mode = stat.S_IMODE(status.st_mode)
+    destination = requested.resolve()
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".legroom-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            if mode is not None:
+                os.chmod(temporary, mode)
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def compress_stdin(
@@ -26,11 +82,11 @@ def compress_stdin(
     from ..runtime.compress import compress
     from ..runtime.config import CompressConfig, CompressResult
 
-    input_text = sys.stdin.read() if input_file == "-" else Path(input_file).read_text()
     try:
-        messages = json.loads(input_text)
-    except json.JSONDecodeError as e:
-        print(f"Error: Invalid JSON input: {e}", file=sys.stderr)
+        input_text = sys.stdin.read() if input_file == "-" else Path(input_file).read_text(encoding="utf-8")
+        messages = _load_conversation_json(input_text)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        print(f"Error: Invalid input: {exc}", file=sys.stderr)
         sys.exit(1)
 
     if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
@@ -75,16 +131,21 @@ def compress_stdin(
     if budget_metadata is not None:
         output.update(budget_metadata)
     output_text = json.dumps(output, indent=2) + "\n"
-    if output_file == "-":
-        sys.stdout.write(output_text)
-    else:
-        Path(output_file).write_text(output_text)
+    try:
+        if output_file == "-":
+            sys.stdout.write(output_text)
+        else:
+            _atomic_write_output(output_file, output_text.encode("utf-8"))
+    except (OSError, UnicodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def expand_stdin(
     input_file: str = "-", output_file: str = "-", format: str = "auto",
     message_index: int | None = None, max_output_chars: int = 16 * 1024 * 1024,
     max_rows: int = 100_000, max_segments: int = 100_000, max_records: int = 100_000,
+    block_index: int | None = None,
 ) -> None:
     """Expand one reversible payload, preserving diff line endings exactly."""
     from ..compressors.csv_compressor import expand_table
@@ -92,24 +153,45 @@ def expand_stdin(
     from ..compressors.smart_crusher import expand_records
 
     try:
-        if format not in {"auto", "diff", "table", "records"}:
+        if block_index is not None and message_index is None:
+            raise ValueError("block index requires a message index")
+        if not isinstance(format, str) or format not in {"auto", "diff", "table", "records"}:
             raise ValueError("format must be auto, diff, table, or records")
-        if min(max_output_chars, max_rows, max_segments, max_records) <= 0:
-            raise ValueError("expansion limits must be positive")
+        for name, value in (("max_output_chars", max_output_chars), ("max_rows", max_rows),
+                            ("max_segments", max_segments), ("max_records", max_records)):
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name, selector in (("message_index", message_index), ("block_index", block_index)):
+            if selector is not None and (not isinstance(selector, int) or isinstance(selector, bool) or selector < 0):
+                raise ValueError(f"{name} must be a nonnegative integer")
         if input_file == "-":
             input_buffer = getattr(sys.stdin, "buffer", None)
             content = input_buffer.read().decode("utf-8") if input_buffer is not None else sys.stdin.read()
         else:
             content = Path(input_file).read_bytes().decode("utf-8")
         if message_index is not None:
-            document = json.loads(content)
+            document = _load_conversation_json(content)
             messages = document.get("messages") if isinstance(document, dict) else document
             if not isinstance(messages, list) or not 0 <= message_index < len(messages):
                 raise ValueError("message index must select an existing message")
             message = messages[message_index]
-            if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-                raise ValueError("selected message must have string content")
-            content = message["content"]
+            if not isinstance(message, dict):
+                raise ValueError("selected message must be an object")
+            if block_index is None:
+                field = "output" if message.get("type") == "function_call_output" else "content"
+                if not isinstance(message.get(field), str):
+                    raise ValueError("selected message must have string content/output; select a text block with --block-index")
+                content = message[field]
+            else:
+                blocks = message.get("content")
+                if not isinstance(blocks, list) or not 0 <= block_index < len(blocks):
+                    raise ValueError("block index must select an existing content block")
+                block = blocks[block_index]
+                if (not isinstance(block, dict) or not isinstance(block.get("type"), str)
+                        or block["type"] not in {"text", "input_text", "output_text"}
+                        or not isinstance(block.get("text"), str)):
+                    raise ValueError("selected block must be a text block with string text")
+                content = block["text"]
         try:
             document = json.loads(content)
         except ValueError:
@@ -130,6 +212,8 @@ def expand_stdin(
             content = expand_table(content, max_output_chars=max_output_chars, max_rows=max_rows)
         elif is_records:
             content = expand_records(content, max_output_chars=max_output_chars, max_records=max_records)
+        if len(content) > max_output_chars:
+            raise ValueError("output exceeds max_output_chars")
         encoded = content.encode("utf-8")
         if output_file == "-":
             output_buffer = getattr(sys.stdout, "buffer", None)
@@ -138,8 +222,8 @@ def expand_stdin(
             else:
                 sys.stdout.write(content)
         else:
-            Path(output_file).write_bytes(encoded)
-    except (OSError, UnicodeError, ValueError) as exc:
+            _atomic_write_output(output_file, encoded)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -242,6 +326,7 @@ def main() -> None:
     expand_parser.add_argument("-o", "--output", default="-", help="Output file (default: stdout)")
     expand_parser.add_argument("--format", choices=("auto", "diff", "table", "records"), default="auto")
     expand_parser.add_argument("--message-index", type=int, default=None, help="Select string content from a message array or compression result")
+    expand_parser.add_argument("--block-index", type=int, default=None, help="Select a native text block within --message-index")
     expand_parser.add_argument("--max-output-chars", type=int, default=16 * 1024 * 1024)
     expand_parser.add_argument("--max-rows", type=int, default=100_000)
     expand_parser.add_argument("--max-segments", type=int, default=100_000)
@@ -327,7 +412,7 @@ def main() -> None:
     if args.command == "expand":
         expand_stdin(
             input_file=args.input, output_file=args.output, format=args.format,
-            message_index=args.message_index, max_output_chars=args.max_output_chars,
+            message_index=args.message_index, block_index=args.block_index, max_output_chars=args.max_output_chars,
             max_rows=args.max_rows, max_segments=args.max_segments, max_records=args.max_records,
         )
         return

@@ -52,6 +52,10 @@ def callable_metadata(callback: Any) -> dict[str, Any]:
     }
     if callable(provider):
         metadata['compression_config'] = config_metadata(provider())
+    external = getattr(callback, 'benchmark_configuration', None)
+    if isinstance(external, dict):
+        metadata['configuration_recorded'] = True
+        metadata['external_compressor_config'] = external
     return metadata
 
 

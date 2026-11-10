@@ -163,24 +163,30 @@ def _build_compression_config(
     if unknown:
         raise ValueError(f"unknown compression config field(s): {', '.join(unknown)}")
     calib_cfg = raw_config.get("calibration")
+    calib = None
     if calib_cfg is not None:
         if not isinstance(calib_cfg, dict):
             raise TypeError("config.calibration must be an object")
         calib = _CalibrationConfig(**calib_cfg)
-        if _ensure_state().calibration.config != calib:
-            _ensure_state().calibration = CalibrationController(calib)
-            _ensure_state().cache.clear()
     known = {k: v for k, v in raw_config.items() if k in _CONFIG_FIELDS}
     cfg = CompressConfig(**known)
 
     # Apply SDK-specific overrides via setattr so the pipeline sees them.
     if raw_config.get("shadow_mode"):
         cfg.shadow_mode = True  # type: ignore[attr-defined]
-    disabled = raw_config.get("disabled_phases")
-    if isinstance(disabled, list):
-        cfg.disabled_phases = tuple(disabled)
-
-    cfg.disabled_phases = tuple(sorted(set(cfg.disabled_phases) | set(_ensure_state().calibration.disabled_phases)))
+    disabled = cfg.disabled_phases
+    if not isinstance(disabled, (list, tuple)) or any(not isinstance(name, str) or not name.strip() for name in disabled):
+        raise ValueError("config.disabled_phases must be an array of non-empty strings")
+    state = _ensure_state()
+    controller = state.calibration
+    if calib is not None and controller.config != calib:
+        controller = CalibrationController(calib)
+    cfg.disabled_phases = tuple(sorted(set(disabled) | set(controller.disabled_phases)))
+    # Commit shared calibration/cache changes only after config construction
+    # and structural validation have succeeded.
+    if controller is not state.calibration:
+        state.calibration = controller
+        state.cache.clear()
     return cfg
 
 

@@ -20,6 +20,10 @@ from legroom.analysis.evaluation import (  # noqa: E402
     ExpectedTermsEvaluator,
     format_markdown,
 )
+from legroom.analysis.external_compressor import (  # noqa: E402
+    ExternalCompressorError,
+    SubprocessCompressor,
+)
 from legroom.analysis.task_replay import SubprocessTaskRunner, TaskRunnerEvaluator  # noqa: E402
 
 
@@ -44,6 +48,10 @@ def main() -> int:
             "without invoking a shell and produces task_verified evidence."
         ),
     )
+    parser.add_argument("--external-compressor-command", action="append", default=[], metavar="NAME=COMMAND",
+                        help="Explicit JSON-over-stdio compressor baseline; repeat for multiple named commands")
+    parser.add_argument("--external-compressor-timeout", type=float, default=300.0)
+    parser.add_argument("--external-compressor-cwd", type=Path)
     parser.add_argument("--task-runner-timeout", type=float, default=300.0)
     parser.add_argument("--task-runner-cwd", type=Path)
     args = parser.parse_args()
@@ -68,14 +76,27 @@ def main() -> int:
             )
         )
     suite = EvaluationSuite.load(args.suite, evaluator=evaluator)
+    external_compressors = {}
+    reserved = set(suite.strategies) | {"identity", "legroom_budget", "recent_budget", "head_tail_budget"}
+    for definition in args.external_compressor_command:
+        name, separator, command = definition.partition("=")
+        if not separator or not name.replace("-", "_").isidentifier() or name in reserved or name in external_compressors:
+            parser.error("external compressor requires a unique non-reserved NAME=COMMAND")
+        try:
+            external_compressors[name] = SubprocessCompressor(
+                shlex.split(command), timeout_seconds=args.external_compressor_timeout, cwd=args.external_compressor_cwd,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.budget_fractions is not None:
         try:
             fractions = tuple(float(value.strip()) for value in args.budget_fractions.split(","))
             reports = run_budget_sweep(
                 suite, model=args.model, repeat=args.repeat,
                 retained_fractions=fractions, strategy_names=strategy_names,
+                additional_strategies=external_compressors,
             )
-        except ValueError as exc:
+        except (ValueError, ExternalCompressorError) as exc:
             parser.error(str(exc))
         if args.as_json:
             print(json.dumps({"schema_version": 1, "budget_sweep": [report.to_dict() for report in reports]}, indent=2, sort_keys=True))
@@ -85,7 +106,11 @@ def main() -> int:
                 for report in reports
             ))
     else:
-        report = suite.run(model=args.model, repeat=args.repeat, strategy_names=strategy_names)
+        suite.strategies.update(external_compressors)
+        try:
+            report = suite.run(model=args.model, repeat=args.repeat, strategy_names=strategy_names)
+        except ExternalCompressorError as exc:
+            parser.error(str(exc))
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True) if args.as_json else format_markdown(report))
     return 0
 

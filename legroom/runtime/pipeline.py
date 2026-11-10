@@ -13,12 +13,15 @@ import contextlib
 import hashlib
 import logging
 import re
+import sys
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import asdict
+from threading import RLock
 from typing import Any, Literal
+from uuid import uuid4
 
 from ..analysis.calibration import CompressionCalibration
 from ..analysis.cross_turn_dedup import DedupBlock, dedup_blocks
@@ -37,14 +40,12 @@ from ..compressors.lossless_compaction import compact_lossless
 from ..compressors.models import apply_profile
 from ..compressors.recursive_json import route_embedded_json
 from ..compressors.semantic_dedup import SemanticDedup, SemanticDedupResult
-from ..compressors.sequential_normalizer import SequentialNumberNormalizer
+from ..compressors.text_compressor import _protected_sentence_indices, _split_sentences_cached
 from ..compressors.token_boundary_aligner import TokenBoundaryAligner
 from ..compressors.token_normalizer import TokenNormalizer
 from ..compressors.tool_schema_compressor import ToolSchemaCompressor
-from ..compressors.whitespace_canonicalizer import WhitespaceCanonicalizer
 from ..output.shaper import OutputShaper
 from .config import CompressConfig
-from .ir import Conversation
 from .phases import CallablePhase, PhaseContext, PhaseProposal, PhaseRunner
 from .prefix_kv_cache import PrefixKVCache, PrefixKVResult
 from .risk_policy import RiskAssessment, RiskPolicy
@@ -61,6 +62,8 @@ def _snapshot_read_results(
     """Capture fresh Read result payloads so later phases cannot rewrite them."""
     snapshots: dict[str, Any] = {}
     for msg in messages:
+        if msg.get("type") == "function_call_output" and isinstance(msg.get("call_id"), str) and msg.get("call_id") in tool_call_ids:
+            snapshots[msg["call_id"]] = deepcopy(msg.get("output"))
         tool_call_id = msg.get("tool_call_id")
         if msg.get("role") == "tool" and tool_call_id in tool_call_ids:
             snapshots[tool_call_id] = deepcopy(msg.get("content"))
@@ -86,6 +89,9 @@ def _restore_read_results(
 
     restored: list[dict[str, Any]] = []
     for msg in messages:
+        if msg.get("type") == "function_call_output" and isinstance(msg.get("call_id"), str) and msg.get("call_id") in snapshots:
+            restored.append({**msg, "output": deepcopy(snapshots[msg["call_id"]])})
+            continue
         tool_call_id = msg.get("tool_call_id")
         if msg.get("role") == "tool" and tool_call_id in snapshots:
             restored.append({**msg, "content": deepcopy(snapshots[tool_call_id])})
@@ -123,6 +129,9 @@ def _restore_read_results_no_risk(
 
     restored: list[dict[str, Any]] = []
     for msg in messages:
+        if msg.get("type") == "function_call_output" and isinstance(msg.get("call_id"), str) and msg.get("call_id") in snapshots:
+            restored.append({**msg, "output": deepcopy(snapshots[msg["call_id"]])})
+            continue
         tool_call_id = msg.get("tool_call_id")
         if msg.get("role") == "tool" and tool_call_id in snapshots:
             restored.append({**msg, "content": deepcopy(snapshots[tool_call_id])})
@@ -207,52 +216,88 @@ class ContentHashCache:
     where the same tool outputs repeat frequently.
     """
 
-    def __init__(self, maxsize: int = 2048) -> None:
-        self._cache: OrderedDict[str, str] = OrderedDict()
+    def __init__(self, maxsize: int = 2048, max_bytes: int = 8 * 1024 * 1024) -> None:
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0
+               for value in (maxsize, max_bytes)):
+            raise ValueError("cache capacities must be nonnegative integers")
+        self._cache: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._bytes = 0
         self._hits = 0
         self._misses = 0
+        self._lock = RLock()
 
-    def get(self, content: str) -> str | None:
-        h = hashlib.sha256(content.encode()).hexdigest()
-        if h in self._cache:
-            self._cache.move_to_end(h)
-            self._hits += 1
-            return self._cache[h]
-        self._misses += 1
-        return None
+    @staticmethod
+    def _key(content: str, namespace: str) -> str:
+        digest = hashlib.sha256()
+        for field in (namespace, content):
+            encoded = field.encode()
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+        return digest.hexdigest()
 
-    def put(self, content: str, compressed: str) -> None:
-        h = hashlib.sha256(content.encode()).hexdigest()
-        if h in self._cache:
-            self._cache.move_to_end(h)
-            self._cache[h] = compressed
-        else:
-            if len(self._cache) >= self._maxsize:
-                self._cache.popitem(last=False)
-            self._cache[h] = compressed
+    def get(self, content: str, *, namespace: str = "") -> str | None:
+        h = self._key(content, namespace)
+        with self._lock:
+            cached = self._cache.get(h)
+            if cached is not None:
+                self._cache.move_to_end(h)
+                self._hits += 1
+                return cached[0]
+            self._misses += 1
+            return None
+
+    def put(self, content: str, compressed: str, *, namespace: str = "") -> None:
+        h = self._key(content, namespace)
+        # Python string sizes include Unicode storage, rather than assuming
+        # character counts equal bytes. Container overhead is entry-bounded.
+        size = sys.getsizeof(h) + sys.getsizeof(compressed)
+        if not self._maxsize or size > self._max_bytes:
+            return
+        with self._lock:
+            previous = self._cache.pop(h, None)
+            if previous is not None:
+                self._bytes -= previous[1]
+            while self._cache and (len(self._cache) >= self._maxsize
+                                   or self._bytes + size > self._max_bytes):
+                _, (_, evicted_size) = self._cache.popitem(last=False)
+                self._bytes -= evicted_size
+            self._cache[h] = (compressed, size)
+            self._bytes += size
 
     @property
     def hits(self) -> int:
-        return self._hits
+        with self._lock:
+            return self._hits
 
     @property
     def misses(self) -> int:
-        return self._misses
+        with self._lock:
+            return self._misses
 
     @property
     def ratio(self) -> float:
-        total = self._hits + self._misses
-        if total == 0:
-            return 0.0
-        return self._hits / total
+        with self._lock:
+            total = self._hits + self._misses
+            return self._hits / total if total else 0.0
 
     @property
     def size(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
+
+    @property
+    def retained_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
 
     def clear(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
+            self._bytes = 0
+            self._hits = 0
+            self._misses = 0
 
 
 class CompressPhase:
@@ -304,6 +349,9 @@ class CompressPhase:
             llm_timeout=llm_timeout,
         )
         self._cache = cache or ContentHashCache()
+        # A caller may share a cache between differently configured phases.
+        # Only this phase's own results are reusable; models are isolated below.
+        self._cache_namespace = uuid4().hex
 
         # Compression calibration — optional, records outcomes for adaptive compression.
         self._calibration: CompressionCalibration | None = None
@@ -322,14 +370,51 @@ class CompressPhase:
         msg: dict[str, Any],
         query_terms: set[str],
         model: str,
+        protected_sentences: set[str] | None = None,
     ) -> dict[str, Any]:
         """Compress a single message. Used by both sequential and parallel paths."""
+        if msg.get("type") == "function_call_output" and isinstance(msg.get("output"), str):
+            rewritten = self._compress_single(
+                {"role": "tool", "content": msg["output"]}, query_terms, model, protected_sentences,
+            )
+            return {**msg, "output": rewritten["content"]}
+        if "content" not in msg:
+            return msg
         content = msg.get("content", "")
+        if isinstance(content, list):
+            blocks: list[Any] = []
+            preceding_context = False
+            for block in content:
+                if (isinstance(block, dict) and isinstance(block.get("type"), str)
+                        and block["type"] in {"text", "input_text", "output_text"}
+                        and isinstance(block.get("text"), str) and set(block) <= {"type", "text"}):
+                    # Compress the text body without flattening the provider
+                    # envelope or changing opaque siblings. Annotated blocks
+                    # remain exact because offsets may refer to their text.
+                    sentences = _split_sentences_cached(block["text"]) if query_terms or protected_sentences or preceding_context else []
+                    relevant = _protected_sentence_indices(
+                        sentences, query_terms, preceding_context=preceding_context,
+                        protected_sentences=protected_sentences,
+                    )
+                    protected = {sentences[index] for index in relevant}
+                    if sentences:
+                        preceding_context = len(sentences) - 1 in relevant
+                    rewritten = self._compress_single(
+                        {**msg, "content": block["text"]}, query_terms, model, protected or None,
+                    )
+                    text = rewritten["content"]
+                    if any(sentence not in text for sentence in protected):
+                        text = block["text"]
+                    blocks.append({**block, "text": text})
+                else:
+                    preceding_context = False
+                    blocks.append(block)
+            return {**msg, "content": blocks}
         if isinstance(content, str) and content.strip():
             # Check compression cache (before lossless, on raw content).
             # Skipped under query-aware compression — see ContentRouter.compress.
-            if not query_terms:
-                cached = self._cache.get(content)
+            if not query_terms and not protected_sentences:
+                cached = self._cache.get(content, namespace=f"{self._cache_namespace}:{model}")
                 if cached is not None:
                     return {**msg, "content": cached}
 
@@ -339,14 +424,15 @@ class CompressPhase:
             # but are literal evidence in structured cells and source strings.
             # Log/search compressors own row factoring and run collapse.
             detected = self._detector.detect(content)
-            if detected in {"text", "log", "search"}:
+            if detected in {"text", "log", "search"} and not query_terms and not protected_sentences:
                 compacted = compact_lossless(content, "text")
                 if compacted.transforms_applied:
                     content = compacted.compressed
 
             # Route through content router with model
+            protection = {"protected_sentences": protected_sentences} if protected_sentences else {}
             compressor_output = self._router.compress(
-                content, source_hint="text", model=model, query_terms=query_terms
+                content, source_hint="text", model=model, query_terms=query_terms, **protection,
             )
             if compressor_output and compressor_output.tokens_saved > 0:
                 content = compressor_output.compressed
@@ -358,7 +444,7 @@ class CompressPhase:
             if compressor_output is not None and compressor_output.content_type == "text":
                 def _dispatch(span: str) -> str | None:
                     output = self._router.compress(
-                        span, source_hint="text", model=model, query_terms=query_terms
+                        span, source_hint="text", model=model, query_terms=query_terms, **protection
                     )
                     return output.compressed if output is not None else None
 
@@ -366,9 +452,21 @@ class CompressPhase:
                 if json_result is not None:
                     content = json_result
 
+            # Structured routing and embedded-JSON rewrites can run after the
+            # sentence selector. Verify the full explicit retention contract at
+            # the end, including backward references anchored in the source.
+            if protected_sentences:
+                source_sentences = _split_sentences_cached(original_content)
+                required = _protected_sentence_indices(
+                    source_sentences, set(), protected_sentences=protected_sentences,
+                )
+                if any(source_sentences[index] not in content for index in required):
+                    content = original_content
+                    compressor_output = None
+
             # Cache the result keyed by the original raw content
-            if content != original_content and not query_terms:
-                self._cache.put(original_content, content)
+            if content != original_content and not query_terms and not protected_sentences:
+                self._cache.put(original_content, content, namespace=f"{self._cache_namespace}:{model}")
 
 
             # Record calibration outcome if enabled
@@ -396,9 +494,7 @@ class CompressPhase:
         """
         query_terms = latest_query_terms(messages) if config.query_aware else set()
         if protected_indices is None:
-            protected_indices = set(RiskPolicy().assess(
-                Conversation.from_mappings(messages)
-            ).protected_indices) if config.risk_policy_enabled else set()
+            protected_indices = set(RiskPolicy().assess_mappings(messages).protected_indices) if config.risk_policy_enabled else set()
         protected = set(protected_indices)
         protected.update(range(max(0, len(messages) - max(config.protect_recent, 0)), len(messages)))
         eligible = [index for index in range(len(messages)) if index not in protected]
@@ -427,7 +523,10 @@ class ThinkingCompactor:
         """Strip thinking blocks."""
         result = []
         for msg in messages:
-            content = msg.get("content", "")
+            if "content" not in msg:
+                result.append(msg)
+                continue
+            content = msg["content"]
             if msg.get("role") == "assistant" and isinstance(content, str):
                 # Only a leading assistant reasoning block is eligible. Tool
                 # output and inline/fenced examples are task evidence.
@@ -566,13 +665,6 @@ class TransformPipeline:
             JsonCanonicalizer() if backend == "llama_cpp" else None
         )
 
-        # Whitespace and Unicode canonicalizer — auto-enabled for llama_cpp backend.
-        # Normalizes whitespace (tabs, multiple spaces, trailing) and Unicode forms
-        # (NFC/NFD, non-breaking spaces) to ensure consistent tokenization.
-        self._ws_canonicalizer: WhitespaceCanonicalizer | None = (
-            WhitespaceCanonicalizer() if backend == "llama_cpp" else None
-        )
-
         # Token normalizer — auto-enabled for llama_cpp backend.
         # Verifies and optimizes text at the token level for KV cache alignment.
         self._token_normalizer: TokenNormalizer | None = (
@@ -602,14 +694,6 @@ class TransformPipeline:
             )
             if stable_prefix_cache_enabled
             else None
-        )
-
-        # Sequential number normalizer — auto-enabled for llama_cpp backend.
-        # Replaces line numbers (file.py:42→file.py:LN), array indices
-        # ([0]→[IDX]), step numbers (step 1→step IDX) with fixed
-        # placeholders so sequential outputs tokenize identically turn-over-turn.
-        self._seq_normalizer: SequentialNumberNormalizer | None = (
-            SequentialNumberNormalizer() if backend == "llama_cpp" else None
         )
 
     def _compute_prefix_key(
@@ -723,7 +807,7 @@ class TransformPipeline:
             config = apply_profile(model, config)
         risk_policy = RiskPolicy()
         risk_assessment = (
-            risk_policy.assess(Conversation.from_mappings(messages))
+            risk_policy.assess_mappings(messages)
             if config.risk_policy_enabled
             else RiskAssessment((), ())
         )
@@ -798,6 +882,7 @@ class TransformPipeline:
                 compress_superseded=lifecycle_enabled and config.compress_superseded,
                 min_size_bytes=config.min_read_lifecycle_bytes,
                 protect_recent=config.protect_recent,
+                query_terms=frozenset(latest_query_terms(phase_messages)) if config.query_aware else frozenset(),
             )
             lifecycle_result = classify_reads(
                 phase_messages,
@@ -919,48 +1004,6 @@ class TransformPipeline:
                 confidence=1.0,
             )
 
-        # Phase 2.55: Whitespace and Unicode canonicalization (llama.cpp KV cache alignment)
-        # Normalizes whitespace (tabs→spaces, multiple spaces→single space, trailing)
-        # and Unicode forms (NFC) to ensure consistent tokenization. This is a
-        # free win — invisible whitespace differences cause 100% KV cache misses
-        # despite being semantically identical.
-        if self._ws_canonicalizer is not None:
-            _ws_canon = self._ws_canonicalizer
-
-            def canonicalize_ws(value: list[dict[str, Any]]) -> PhaseProposal:
-                canonical_count = 0
-                output = list(value)
-                for i, msg in enumerate(value):
-                    content = msg.get("content", "")
-                    if isinstance(content, str) and content.strip():
-                        result = _ws_canon.normalize(
-                            content, backend=self.backend
-                        )
-                        if result.changes > 0:
-                            output[i] = {**msg, "content": result.text}
-                            canonical_count += result.changes
-
-                # Use read-only restoration: preserve fresh Read results but
-                # do NOT apply risk-policy restoration.
-                output = _restore_read_results_no_risk(output, fresh_read_snapshots)
-                warnings: tuple[str, ...] = ()
-                if canonical_count > 0:
-                    warnings = (
-                        f"whitespace_canonicalization: {canonical_count} changes "
-                        f"(cache alignment)",
-                    )
-                return PhaseProposal(output, warnings=warnings)
-
-            current_messages = self._run_phase(
-                name="whitespace_canonicalization",
-                transform_name="whitespace_canonicalization",
-                messages=current_messages,
-                transform=canonicalize_ws,
-                model=model,
-                protected_spans=protected_spans,
-                confidence=1.0,
-            )
-
         # Phase 2.58: Token-level normalization/verification (llama.cpp KV cache alignment)
         # Optimizes text at the token level to ensure consistent token sequences.
         # This complements character-level normalization by verifying that
@@ -1039,74 +1082,6 @@ class TransformPipeline:
                 transform=align_tokens,
                 model=model,
                 protected_spans=protected_spans,
-                confidence=1.0,
-            )
-
-        # Phase 2.6: Sequential number normalization (llama.cpp KV cache alignment)
-        # Replaces sequential line numbers (file.py:42→file.py:LN), array indices
-        # ([0]→[IDX]), step numbers (step 1→step IDX) with fixed placeholders so
-        # grep/search results from different turns tokenize identically.
-        if self._seq_normalizer is not None:
-            _seq_norm = self._seq_normalizer
-
-            def normalize_seq(value: list[dict[str, Any]]) -> PhaseProposal:
-                normalized_count = 0
-                output = list(value)
-                for i, msg in enumerate(value):
-                    content = msg.get("content", "")
-                    if isinstance(content, str) and content.strip():
-                        result = _seq_norm.normalize(
-                            content, backend=self.backend
-                        )
-                        if result.normalized_count > 0:
-                            output[i] = {**msg, "content": result.text}
-                            normalized_count += result.normalized_count
-
-                # Use read-only restoration: preserve fresh Read results but
-                # do NOT apply risk-policy restoration, which would undo the
-                # normalization the compression phase would later re-apply.
-                output = _restore_read_results_no_risk(output, fresh_read_snapshots)
-                warnings: tuple[str, ...] = ()
-                if normalized_count > 0:
-                    warnings = (
-                        f"sequential_normalization: {normalized_count} numbers "
-                        f"normalized to placeholders (cache alignment)",
-                    )
-                return PhaseProposal(output, warnings=warnings)
-
-            current_messages = self._run_phase(
-                name="sequential_normalization",
-                transform_name="sequential_normalization",
-                messages=current_messages,
-                transform=normalize_seq,
-                model=model,
-                protected_spans=protected_spans,
-                confidence=1.0,
-            )
-
-        # Phase 2.8: Cross-turn dedup
-        if self.cross_turn_dedup_enabled:
-            def cross_turn(value: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                output = list(value)
-                blocks = [
-                    DedupBlock(i, msg.get("content", "")) for i, msg in enumerate(value)
-                ]
-                deduped = dedup_blocks(blocks)
-                for i, block in enumerate(deduped):
-                    if i < len(value) and isinstance(value[i].get("content", ""), str):
-                        output[i] = {**value[i], "content": block.content}
-                # Use read-only restoration to preserve KV-cache alignment
-                # (sequential normalization) applied by earlier phases.
-                return _restore_read_results_no_risk(output, fresh_read_snapshots)
-
-            current_messages = self._run_phase(
-                name="cross_turn_dedup",
-                transform_name="cross_turn_dedup",
-                messages=current_messages,
-                transform=cross_turn,
-                model=model,
-                protected_spans=protected_spans,
-                reversible=True,
                 confidence=1.0,
             )
 
@@ -1222,7 +1197,9 @@ class TransformPipeline:
                             value, config, model=model,
                             protected_indices=set(risk_assessment.protected_indices) | {
                                 index for index, message in enumerate(value)
-                                if message.get("tool_call_id") in fresh_read_snapshots
+                                if (isinstance(message.get("tool_call_id"), str) and message.get("tool_call_id") in fresh_read_snapshots)
+                                or (message.get("type") == "function_call_output" and isinstance(message.get("call_id"), str)
+                                    and message.get("call_id") in fresh_read_snapshots)
                             },
                         ),
                         fresh_read_snapshots,
@@ -1272,6 +1249,42 @@ class TransformPipeline:
                 confidence=1.0,
                 allow_inflation=True,
                 preserve_message_count=False,
+            )
+
+        # Final exact dedup: targets and indices must reflect all preceding
+        # content rewrites and CCR instruction insertion.
+        final_protected = set(RiskPolicy().assess_mappings(current_messages).protected_indices) if config.risk_policy_enabled else set()
+        final_protected.update(range(
+            max(0, len(current_messages) - max(config.protect_recent, 0)), len(current_messages),
+        ))
+        protected_spans = (
+            *(f"message:{index}" for index in sorted(final_protected)),
+            *(span for span in protected_spans if span.startswith("tool_call:")),
+        )
+        # Cross-turn dedup
+        if self.cross_turn_dedup_enabled:
+            def cross_turn(value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                output = list(value)
+                blocks = [
+                    DedupBlock(i, msg.get("content", "")) for i, msg in enumerate(value)
+                ]
+                deduped = dedup_blocks(blocks, model=model, protected_indices=final_protected)
+                for i, block in enumerate(deduped):
+                    if i < len(value) and isinstance(value[i].get("content"), str):
+                        output[i] = {**value[i], "content": block.content}
+                # Use read-only restoration to preserve KV-cache alignment
+                # (sequential normalization) applied by earlier phases.
+                return _restore_read_results_no_risk(output, fresh_read_snapshots)
+
+            current_messages = self._run_phase(
+                name="cross_turn_dedup",
+                transform_name="cross_turn_dedup",
+                messages=current_messages,
+                transform=cross_turn,
+                model=model,
+                protected_spans=protected_spans,
+                reversible=True,
+                confidence=1.0,
             )
 
         tokens_after = count_tokens_messages(current_messages, model)

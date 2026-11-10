@@ -137,3 +137,85 @@ def test_model_preset_resolved_before_comparing_protection_rules():
     assert effective["use_model_profile"] is False
     assert report.metadata["model_profile_resolved"] is True
     assert config.use_model_profile and config.protect_recent == 0
+
+
+def test_budget_requires_every_trial_to_fit():
+    calls = 0
+
+    def external(messages, model, budget):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            messages.append({"role": "assistant", "content": "extra padding " * 1000})
+        return messages
+
+    report, = run_budget_sweep(
+        _suite(), model="gpt-4o", retained_fractions=(1.0,), repeat=2,
+        additional_strategies={"flaky": external}, strategy_names=("flaky",),
+    )
+    point, = report.points
+    assert point.trials[-1].tokens_after <= point.token_budget
+    assert point.trials[0].tokens_after > point.token_budget
+    assert not point.budget_met
+    assert point.tokens_after == point.trials[0].tokens_after
+
+
+@pytest.mark.parametrize('options', [
+    {'repeat': True}, {'repeat': 1.5}, {'repeat': 0},
+    {'retained_fractions': [True]}, {'retained_fractions': ['0.5']},
+    {'retained_fractions': [None]}, {'retained_fractions': [float('nan')]},
+    {'retained_fractions': [float('inf')]},
+    {'strategy_names': []}, {'strategy_names': ['identity', 'identity']},
+    {'strategy_names': 'identity'}, {'strategy_names': [[]]},
+])
+def test_invalid_sweep_options_do_not_execute_suite(monkeypatch, options):
+    def unexpected(*args, **kwargs):
+        pytest.fail('invalid sweep options must fail before suite execution')
+
+    monkeypatch.setattr(EvaluationSuite, 'run', unexpected)
+    with pytest.raises(ValueError):
+        run_budget_sweep(_suite(), model='gpt-4o', **options)
+
+
+def test_baseline_protection_uses_freshness_and_query_without_rewriting_reads():
+    from legroom.analysis.budget_evaluation import _protected_indices
+
+    source = 'OLD_CHECKSUM = "digest_7192"\n' + '# Exact historical source.\n' * 80
+    prefix = [
+        {'role': 'assistant', 'tool_calls': [{'id': 'old', 'function': {'name': 'Read', 'arguments': '{"file_path":"source.py"}'}}]},
+        {'role': 'tool', 'tool_call_id': 'old', 'content': source},
+        {'role': 'assistant', 'tool_calls': [{'id': 'edit', 'function': {'name': 'Edit', 'arguments': '{"file_path":"source.py"}'}}]},
+        {'role': 'tool', 'tool_call_id': 'edit', 'content': 'Edit completed.'},
+    ]
+    config = CompressConfig(protect_recent=0, ccr_enabled=False)
+    relevant = [*prefix, {'role': 'user', 'content': 'What was OLD_CHECKSUM before the edit?'}]
+    unrelated = [*prefix, {'role': 'user', 'content': 'Continue with unrelated deployment.'}]
+    original = deepcopy(relevant)
+    assert 1 in _protected_indices(relevant, config)
+    assert 1 not in _protected_indices(unrelated, config)
+    assert relevant == original
+    for mode in ('recent', 'head_tail'):
+        protected = _truncate(relevant, 'gpt-4o', 100, config, mode)
+        assert protected[1] == relevant[1]
+        assert count_tokens_messages(protected, 'gpt-4o') > 100
+        assert _truncate(unrelated, 'gpt-4o', 100, config, mode)[1] != unrelated[1]
+
+
+def test_budget_reports_known_policy_floor_separately_from_remaining_constraints():
+    messages = [
+        {'role': 'system', 'content': 'Exact policy evidence. ' * 200},
+        {'role': 'assistant', 'content': 'Background discussion. ' * 50},
+        {'role': 'user', 'content': 'Summarize.'},
+    ]
+    suite = EvaluationSuite('floor', (Fixture('policy-heavy', '', messages, ()),))
+    reports = run_budget_sweep(suite, model='gpt-4o', retained_fractions=(0.25, 1.0), repeat=1,
+                               strategy_names=('identity',))
+    for report, exceeds in zip(reports, (True, False), strict=True):
+        floor = report.metadata['policy_protection_by_fixture']['policy-heavy']
+        assert floor['token_budget'] == report.points[0].token_budget
+        assert floor['policy_protected_message_indices'] == [0, 2]
+        assert floor['policy_protected_message_tokens'] == count_tokens_messages([messages[0], messages[2]])
+        assert floor['policy_protected_messages_exceed_budget'] is exceeds
+        assert 'Policy-protected token cost' in format_markdown(report)
+        assert f"| policy-heavy | {floor['token_budget']} | {floor['policy_protected_message_tokens']} |" in format_markdown(report)
+        assert report.to_dict()['metadata']['policy_protection_by_fixture']['policy-heavy'] == floor

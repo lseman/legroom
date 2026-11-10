@@ -1,34 +1,18 @@
-"""LLM-powered text summarization for deep context compression.
+"""Optional lossy LLM text summarization with explicit fallback reporting.
 
-When an LLM API is available, this module uses the model to summarize
-large text blocks -- achieving compression ratios far beyond what
-TF-IDF sentence scoring can manage, while preserving semantic content.
+A configured endpoint can produce a text summary. Failure handling can use
+precomputed fallback text, a fallback compressor, or the original source.
+Neither summarization nor sentence-selection fallback proves downstream answer
+quality. Query-aware routing bypasses this summarizer to retain lexical evidence.
 
-Unlike naive token-dropping (which produces garbled fragments), the
-LLM generates a coherent summary that the target model can reason
-from. A compact header preserves exact values and key details.
-
-Pipeline::
-
-    from legroom.compressors.llm_summarizer import LLMSummarizer
+Example::
 
     summarizer = LLMSummarizer(
-        llm_api="https://api.openai.com/v1",
-        llm_model="gpt-4o",
-        api_key="sk-...",
+        api_base="https://api.openai.com/v1",
+        model="gpt-4o",
+        api_key="...",
     )
-    compressed = summarizer.compress(
-        "Very long text block...",
-        model="claude-3-5-sonnet",
-    )
-
-The summarizer is **quality-gated**: if the LLM fails, it falls back
-silently to the lossless TextCompressor (or skips entirely).
-
-Usage modes:
-  - **summarize**: Generate a compressed summary of the text
-  - **extract_values**: Extract exact numeric/string values from text
-  - **compress_with_fallback**: Try LLM first, fall back to TF-IDF
+    result = summarizer.compress(source, fallback=selected_sentences)
 """
 
 from __future__ import annotations
@@ -37,7 +21,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -102,6 +86,30 @@ and final result intact.
 Input:
 {text}
 """
+
+
+def _completion_url(api_base: str) -> str:
+    """Append the completion route while retaining base prefixes and query data."""
+    base = urlsplit(api_base)
+    path = base.path.rstrip("/") + "/chat/completions"
+    return urlunsplit((base.scheme, base.netloc, path, base.query, ""))
+
+
+def _response_text(document: Any) -> str | None:
+    """Accept a completed text response; malformed/interrupted output falls back."""
+    if not isinstance(document, dict):
+        return None
+    choices = document.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    if choice.get("finish_reason") not in (None, "stop"):
+        return None
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal") or message.get("tool_calls"):
+        return None
+    content = message.get("content")
+    return content if isinstance(content, str) and content.strip() else None
 
 
 @dataclass
@@ -184,8 +192,8 @@ class LLMSummarizer:
             model: Target model (for token counting and context).
             mode: Compression mode -- "summarize", "extract_values", \
                 or "compress_with_fallback".
-            fallback: Fallback compressor to use if LLM fails.
-                Should have a `compress(content, model)` method.
+            fallback: Precomputed fallback text or a compressor with a
+                `compress(content, model=...)` method. Used when unavailable or failed.
 
         Returns:
             LLMSummaryResult with compressed text and metadata.
@@ -193,38 +201,34 @@ class LLMSummarizer:
         original_tokens = count_tokens(content, model)
 
         if self._config is None:
+            fallback_text = self._fallback_text(content, model, fallback)
             return LLMSummaryResult(
-                compressed=content,
+                compressed=fallback_text,
                 original_token_count=original_tokens,
-                compressed_token_count=original_tokens,
+                compressed_token_count=count_tokens(fallback_text, model),
                 fallback_used=True,
             )
 
-        # Truncate to maximum input tokens
-        truncated = self._truncate_to_token_limit(content, _MAX_SUMMARY_INPUT_TOKENS)
+        if count_tokens(content, self._config.model) > _MAX_SUMMARY_INPUT_TOKENS:
+            fallback_text = self._fallback_text(content, model, fallback)
+            return LLMSummaryResult(
+                compressed=fallback_text, original_token_count=original_tokens,
+                compressed_token_count=count_tokens(fallback_text, model), fallback_used=True,
+                metadata={"fallback_reason": "input_token_limit", "input_token_limit": _MAX_SUMMARY_INPUT_TOKENS},
+            )
 
         if mode == "summarize":
-            compressed = self._summarize(truncated, model)
+            compressed = self._summarize(content, model)
         elif mode == "extract_values":
-            compressed = self._extract_values(truncated, model)
+            compressed = self._extract_values(content, model)
         else:
-            compressed = self._summarize(truncated, model)
+            compressed = self._summarize(content, model)
 
-        if compressed is None:
-            # LLM failed -- fall back
-            if fallback is not None:
-                try:
-                    result = fallback.compress(content, model)
-                    if hasattr(result, "compressed"):
-                        compressed = result.compressed
-                    elif hasattr(result, "output"):
-                        compressed = result.output
-                    else:
-                        compressed = content
-                except (TypeError, AttributeError):
-                    compressed = content
-            else:
-                compressed = content
+        no_savings = compressed is not None and mode != "extract_values" and count_tokens(compressed, model) >= original_tokens
+        fallback_used = compressed is None or no_savings
+        reason = "no_token_savings" if no_savings else "generation_failed"
+        if compressed is None or no_savings:
+            compressed = self._fallback_text(content, model, fallback)
 
         compressed_tokens = count_tokens(compressed, model)
 
@@ -233,8 +237,26 @@ class LLMSummarizer:
             original_token_count=original_tokens,
             compressed_token_count=compressed_tokens,
             summary_prompt_used=True,
-            fallback_used=compressed == content and original_tokens != compressed_tokens,
+            fallback_used=fallback_used,
+            metadata={"fallback_reason": reason} if fallback_used else {},
         )
+
+    @staticmethod
+    def _fallback_text(content: str, model: str, fallback: Any) -> str:
+        candidate: Any
+        try:
+            if isinstance(fallback, str):
+                candidate = fallback
+            elif fallback is not None:
+                result = fallback.compress(content, model=model)
+                candidate = getattr(result, "compressed", getattr(result, "output", None))
+            else:
+                return content
+            if isinstance(candidate, str) and candidate.strip() and count_tokens(candidate, model) <= count_tokens(content, model):
+                return candidate
+        except Exception:  # best-effort fallback compressor boundary
+            logger.debug("Fallback compressor failed; retaining source", exc_info=True)
+        return content
 
     async def compress_async(
         self,
@@ -259,18 +281,27 @@ class LLMSummarizer:
                 compressed=content,
                 original_token_count=original_tokens,
                 compressed_token_count=original_tokens,
+                fallback_used=True,
             )
 
-        truncated = self._truncate_to_token_limit(content, _MAX_SUMMARY_INPUT_TOKENS)
+        if count_tokens(content, self._config.model) > _MAX_SUMMARY_INPUT_TOKENS:
+            return LLMSummaryResult(
+                compressed=content, original_token_count=original_tokens,
+                compressed_token_count=original_tokens, fallback_used=True,
+                metadata={"fallback_reason": "input_token_limit", "input_token_limit": _MAX_SUMMARY_INPUT_TOKENS},
+            )
 
         if mode == "summarize":
-            compressed = await self._summarize_async(truncated, model)
+            compressed = await self._summarize_async(content, model)
         elif mode == "extract_values":
-            compressed = await self._extract_values_async(truncated, model)
+            compressed = await self._extract_values_async(content, model)
         else:
-            compressed = await self._summarize_async(truncated, model)
+            compressed = await self._summarize_async(content, model)
 
-        if compressed is None:
+        no_savings = compressed is not None and mode != "extract_values" and count_tokens(compressed, model) >= original_tokens
+        fallback_used = compressed is None or no_savings
+        reason = "no_token_savings" if no_savings else "generation_failed"
+        if compressed is None or no_savings:
             compressed = content
 
         compressed_tokens = count_tokens(compressed, model)
@@ -280,18 +311,9 @@ class LLMSummarizer:
             original_token_count=original_tokens,
             compressed_token_count=compressed_tokens,
             summary_prompt_used=True,
+            fallback_used=fallback_used,
+            metadata={"fallback_reason": reason} if fallback_used else {},
         )
-
-    def _truncate_to_token_limit(self, text: str, max_tokens: int) -> str:
-        """Truncate text to a maximum token count, preserving word boundaries."""
-        if count_tokens(text, "gpt-4o") <= max_tokens:
-            return text
-
-        # Simple truncation: keep the beginning and end, add ellipsis
-        estimated_chars_per_token = 4
-        max_chars = max_tokens * estimated_chars_per_token
-        half = max_chars // 2
-        return text[:half] + "\n\n... [truncated for compression] ...\n\n" + text[-half:]
 
     def _summarize(self, text: str, model: str) -> str | None:
         """Synchronous LLM summarization."""
@@ -301,7 +323,7 @@ class LLMSummarizer:
         try:
             prompt = _SUMMARY_PROMPT.format(text=text)
             response = httpx.post(
-                urljoin(self._config.api_base, "chat/completions"),
+                _completion_url(self._config.api_base),
                 json={
                     "model": self._config.model,
                     "messages": [
@@ -327,8 +349,8 @@ class LLMSummarizer:
             )
             response.raise_for_status()
             data = response.json()
-            return data["choices"][0]["message"]["content"]
-        except httpx.HTTPError:
+            return _response_text(data)
+        except (json.JSONDecodeError, UnicodeError, httpx.HTTPError):
             logger.debug("LLM summarization failed, falling back")
             return None
 
@@ -341,7 +363,7 @@ class LLMSummarizer:
             async with httpx.AsyncClient(timeout=self._config.timeout) as client:
                 prompt = _SUMMARY_PROMPT.format(text=text)
                 response = await client.post(
-                    urljoin(self._config.api_base, "chat/completions"),
+                    _completion_url(self._config.api_base),
                     json={
                         "model": self._config.model,
                         "messages": [
@@ -366,8 +388,8 @@ class LLMSummarizer:
                 )
                 response.raise_for_status()
                 data = response.json()
-                return data["choices"][0]["message"]["content"]
-        except httpx.HTTPError:
+                return _response_text(data)
+        except (json.JSONDecodeError, UnicodeError, httpx.HTTPError):
             logger.debug("Async LLM summarization failed, falling back")
             return None
 
@@ -379,7 +401,7 @@ class LLMSummarizer:
         try:
             prompt = _VALUE_EXTRACTION_PROMPT.format(text=text)
             response = httpx.post(
-                urljoin(self._config.api_base, "chat/completions"),
+                _completion_url(self._config.api_base),
                 json={
                     "model": self._config.model,
                     "messages": [
@@ -396,9 +418,12 @@ class LLMSummarizer:
             )
             response.raise_for_status()
             data = response.json()
-            values = json.loads(data["choices"][0]["message"]["content"])
-            return json.dumps(values, indent=2, ensure_ascii=False)
-        except (json.JSONDecodeError, httpx.HTTPError):
+            response_text = _response_text(data)
+            if response_text is None:
+                return None
+            values = json.loads(response_text)
+            return json.dumps(values, indent=2, ensure_ascii=False) if isinstance(values, dict) else None
+        except (json.JSONDecodeError, UnicodeError, httpx.HTTPError):
             logger.debug("LLM value extraction failed, falling back")
             return None
 
@@ -411,7 +436,7 @@ class LLMSummarizer:
             async with httpx.AsyncClient(timeout=self._config.timeout) as client:
                 prompt = _VALUE_EXTRACTION_PROMPT.format(text=text)
                 response = await client.post(
-                    urljoin(self._config.api_base, "chat/completions"),
+                    _completion_url(self._config.api_base),
                     json={
                         "model": self._config.model,
                         "messages": [
@@ -427,8 +452,11 @@ class LLMSummarizer:
                 )
                 response.raise_for_status()
                 data = response.json()
-                values = json.loads(data["choices"][0]["message"]["content"])
-                return json.dumps(values, indent=2, ensure_ascii=False)
-        except (json.JSONDecodeError, httpx.HTTPError):
+                response_text = _response_text(data)
+                if response_text is None:
+                    return None
+                values = json.loads(response_text)
+                return json.dumps(values, indent=2, ensure_ascii=False) if isinstance(values, dict) else None
+        except (json.JSONDecodeError, UnicodeError, httpx.HTTPError):
             logger.debug("Async LLM value extraction failed, falling back")
             return None

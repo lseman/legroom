@@ -110,3 +110,65 @@ def test_proxy_cli_passes_budget_settings(monkeypatch):
     assert calls[0]["budget_policy"] == "reject"
     assert calls[0]["max_compression_concurrency"] == 3
     assert calls[0]["compression_timeout"] == 2.5
+
+
+@pytest.mark.parametrize('raw', [
+    '[{"role":"user","content":"first","content":"second"}]',
+    '[{"role":"user","content":"query","metadata":{"key":1,"key":2}}]',
+    '[{"role":"user","content":"query","metadata":NaN}]',
+    '[{"role":"user","content":"query","metadata":Infinity}]',
+    '[{"role":"user","content":"query","metadata":1e999}]',
+])
+def test_ambiguous_conversation_json_fails_before_compression_or_output(tmp_path, monkeypatch, capsys, raw):
+    import importlib
+
+    module = importlib.import_module('legroom.runtime.compress')
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('invalid conversation JSON must not enter compression')
+
+    monkeypatch.setattr(module, 'compress', unexpected)
+    monkeypatch.setattr(sys, 'stdin', StringIO(raw))
+    output = tmp_path / 'result.json'
+    output.write_text('Existing exact artifact.')
+    with pytest.raises(SystemExit) as error:
+        compress_stdin(output_file=str(output))
+    assert error.value.code == 1
+    assert output.read_text() == 'Existing exact artifact.'
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'Error:' in captured.err and 'Traceback' not in captured.err
+
+
+@pytest.mark.parametrize('failure', ['missing_input', 'invalid_utf8', 'write_failure'])
+def test_compression_cli_io_errors_are_clean_and_preserve_output(tmp_path, monkeypatch, capsys, failure):
+    import legroom.integration.cli as module
+
+    source = tmp_path / 'source.json'
+    if failure == 'invalid_utf8':
+        source.write_bytes(b'\xff')
+    elif failure == 'write_failure':
+        source.write_text('[{"role":"user","content":"query"}]')
+
+        def fail(*args, **kwargs):
+            raise OSError('Simulated replacement failure')
+
+        monkeypatch.setattr(module.os, 'replace', fail)
+    output = tmp_path / 'result.json'
+    output.write_text('Existing exact artifact.')
+    with pytest.raises(SystemExit) as error:
+        compress_stdin(input_file=str(source), output_file=str(output))
+    assert error.value.code == 1
+    assert output.read_text() == 'Existing exact artifact.'
+    assert list(tmp_path.glob('.legroom-*.tmp')) == []
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'Error:' in captured.err and 'Traceback' not in captured.err
+
+
+def test_json_looking_literal_text_remains_valid_conversation_content(monkeypatch, capsys):
+    literal = 'NaN Infinity and {"key":1,"key":2} are quoted source evidence.'
+    _input(monkeypatch, [{'role': 'user', 'content': literal}])
+    compress_stdin()
+    result = json.loads(capsys.readouterr().out)
+    assert result['messages'] == [{'role': 'user', 'content': literal}]

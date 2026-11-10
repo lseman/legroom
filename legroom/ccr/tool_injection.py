@@ -85,6 +85,8 @@ class CCRToolInjector:
         seen: set[str] = set()
 
         for message in messages:
+            if message.get("type") == "function_call_output" and isinstance(message.get("output"), str):
+                self._scan_text(message["output"], seen)
             content = message.get("content", "")
 
             if isinstance(content, str):
@@ -93,20 +95,26 @@ class CCRToolInjector:
                 for block in content:
                     if isinstance(block, dict):
                         btype = block.get("type", "")
-                        if btype == "text":
+                        if isinstance(btype, str) and btype in {"text", "input_text", "output_text"}:
                             self._scan_text(block.get("text", ""), seen)
                         elif btype == "tool_result":
                             tool_content = block.get("content", "")
                             if isinstance(tool_content, str):
                                 self._scan_text(tool_content, seen)
+                            elif isinstance(tool_content, list):
+                                for part in tool_content:
+                                    if isinstance(part, dict) and isinstance(part.get("type"), str) and part["type"] in {"text", "input_text", "output_text"}:
+                                        self._scan_text(part.get("text", ""), seen)
             elif isinstance(content, dict):
                 for value in content.values():
                     if isinstance(value, str):
                         self._scan_text(value, seen)
 
-            for part in message.get("parts", []):
-                if isinstance(part, dict) and "text" in part:
-                    self._scan_text(part["text"], seen)
+            parts = message.get("parts")
+            if isinstance(parts, list):
+                for part in parts:
+                    if isinstance(part, dict) and "text" in part:
+                        self._scan_text(part["text"], seen)
 
         if store is not None:
             self._detected_hashes = [key for key in self._detected_hashes if store.retrieve(key) is not None]

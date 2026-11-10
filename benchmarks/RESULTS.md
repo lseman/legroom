@@ -1,40 +1,243 @@
 # Current offline benchmark evidence
 
-The current 14-trace suite passes every declared retention and structure check
-with the normal Legroom strategy. These checks do not measure downstream model
-answers, real provider token billing, or inference speed. No SOTA claim follows
-from these results.
+The current 19-trace suite includes a llama.cpp pipeline strategy and literal-value
+coverage. Normal Legroom, MMR, and `legroom_llama` pass every declared retention
+and structure check on every trial, with invariant score 1. These are offline
+checks; they do not measure downstream model answers, real provider billing,
+llama.cpp cache hits, or inference throughput. No SOTA claim follows.
 
-The matched budget sweep uses the same original conversation token fraction for
-all strategies, keeps protected content, and reports infeasible outputs openly:
+The [snapshot](current-results.json) records 399 strategy/fixture points and 1,197
+trials: nine standard strategies plus four strategies at each of three matched
+budget targets. Every trial is graded. Output tokens use the maximum, invariants
+the minimum, task scores the mean, and pass outcomes require every trial to pass.
+Source/corpus fingerprints, configurations, dependencies, commands, and output
+hashes are recorded. Full grader details can be regenerated with those commands.
 
 | Retained-token target | Legroom traces within budget | Declared checks passing |
 | --- | --- | --- |
-| 25% | 2 / 14 | 14 / 14 |
-| 50% | 5 / 14 | 14 / 14 |
-| 75% | 7 / 14 | 14 / 14 |
+| 25% | 4 / 19 | 19 / 19 |
+| 50% | 8 / 19 | 19 / 19 |
+| 75% | 12 / 19 | 19 / 19 |
 
-Budget compression now measures normal caller settings before escalating. On
-`plain_text_query` at the 75% target, the normal candidate uses 1,163 tokens,
-below the 1,650-token limit. Omission markers now identify each removed source
-span rather than implying that all retained passages were originally adjacent. At tighter targets it still retries
-from original evidence. A fitting result stops the search; an infeasible search
-returns its smallest measured candidate and an explicit warning.
+The literal-value trace fits at 50% and 75%. Compact search framing also lets
+`search_evidence` fit at 75%. Protected instructions, fresh reads, query evidence,
+source-preserving codecs, and framing can prevent fitting. The policy-only floor
+is reported separately: it exceeds the 25% target for `coding_agent_reads` alone,
+and no trace's policy-only floor exceeds its 50% or 75% target. A lower policy
+cost does not prove feasibility. Budget retries start from original evidence,
+measure normal settings first, then retain the smallest validated candidate.
 
-A separate 2,000-record regression requests a specific observation under a
-200-token budget. A fixed 5% text ratio leaves 1,233 tokens; feedback-guided
-retries reach 189 tokens in three attempts while retaining the complete requested
-record. This is exact evidence-retention coverage, not a model-answer test.
-Run it with `python -m pytest tests/test_budget.py::test_feedback_reaches_long_document_budget_below_five_percent`.
+The new `cache_literal_evidence` trace verifies exact double-space paths,
+decomposed Unicode, nonbreaking spaces, signed zero, UUIDs, timestamps, checksums,
+line locations, array indices, step numbers, and JSON-looking Python string
+literal semantics. Embedded-JSON formatting/routing skip quoted literals, code
+fences, and recognized source-code contexts; an unquoted data object after a
+quoted region can still be processed. All three Legroom variants reduce
+it from 680 to 440 estimated tokens while passing its checks. Regressions also
+verify that the former lossy whitespace, coordinate, and identifier rewrites fail
+these checks. The llama.cpp variant uses the same `gpt-4o` token estimator as other
+strategies; it does not measure native llama tokenization or serving behavior.
 
-Machine-readable points, dependency versions, shared corpus/source hashes for
-standard and budget runs, and reproduction commands are in [current-results.json](current-results.json).
-Normal-suite results use three repetitions. Timing values are local observations,
-not a controlled performance comparison.
+The qualified frontier requires known fixture coverage exactly once per strategy, passed declared
+checks, exact invariants, and every requested budget met. The mathematical
+tradeoff frontier remains available separately. In this run only `legroom_llama`
+is on the qualified standard frontier because it uses 15,608 estimated tokens
+summed across traces versus 15,609 for normal Legroom: a one-token difference,
+not evidence of meaningful superiority. No full-suite budget strategy qualifies
+at 25%, 50%, or 75%. Invariant grading shares the runtime risk policy, including
+prior user restrictions and opaque provider content. Ordered exact matching
+allows inserted retrieval preambles while still requiring every original
+protected occurrence; fingerprints locate candidates but do not establish value
+equivalence. The insertion-grading correction does not change token counts,
+task outcomes, or invariant scores on the current 399 points. Keyword checks exclude the
+current question, so it cannot stand in for missing source evidence.
+
+The [local ML comparison](local-ml-results.json) and
+[threshold comparison](local-ml-thresholds.json) use the frozen
+[16-trace ML suite](ml-evidence-suite-v1.json). Their source, model, tokenizer, and
+benchmark-script fingerprints are recorded. The threshold run covers 96 points
+and 288 trials at 0.5, 0.7, and 0.9 with a 0.15 savings gate; all declared checks
+pass. Thresholds 0.5/0.7 produce no extra savings and 99 `no_saving_spans` outcomes
+each. At 0.9 the total falls from 13,805 to 13,783 estimated tokens: 3 each on
+`delayed_constraint` and `plain_text_query`, plus 16 on `read_lifecycle_evidence`.
+This small 22-token gain does not justify a default change or establish answer
+quality. Reproduction commands explicitly select the frozen suite; the main
+corpus can grow without changing this comparison's fixture scope. Resources are
+warmed before timing, and timings are local observations only.
+
+The [scoring microbenchmark](text-scoring-memory.json) records document-local word
+sharing over 20,000 sentences: temporary peak allocation falls from 20.1 MB to
+8.5 MB on repetitive text and remains 19.4 MB on diverse text, with identical
+score hashes. Bounded MMR structures over 50,000 sentences reduce temporary peak
+allocation from 5.35 MB to 0.55 MB with the same selected-index hash. These peaks
+exclude already-created source sentences and are not total process memory or
+inference measurements. Reproduce with `python benchmarks/benchmark_text_scoring.py`.
+The separate 2,000-record budget regression is recorded in the main snapshot;
+it checks exact requested-record retention rather than model answers.
+
+The [failed-baseline grading microbenchmark](invariant-grading.json) uses 1,501
+messages per side with missing policy roles. A lazy structural-field index reduces
+one local measurement from 0.720 seconds to 0.006 seconds while retaining the
+exact score. Five hundred seeded differential cases also retain their preceding
+scores. Index candidates are checked against full typed values, including under
+forced hash collisions. Reproduce the current case with
+`python benchmarks/benchmark_invariant_grading.py`. This is grading performance,
+not compression, model inference, or a general throughput measurement. The full
+357-point / 1,071-trial refresh retains its prior task and invariant scores.
+
+The latest source-fingerprinted refresh retains all 357 points' task scores/pass
+outcomes and invariants. Search compression now measures compact layouts that
+omit added display indentation while retaining paths, line numbers, row order,
+duplicate counts, source whitespace, diagnostics, and full query-relevant rows.
+This reduces `search_evidence` from 661 to 591 estimated tokens and
+`delayed_constraint` from 270 to 258. Normal Legroom's summed output falls by
+82 tokens, from 14,247 to 14,165, and its 75% budget fit improves from 9/17 to
+10/17. The qualification rule also rejects duplicate fixture rows. Recent optional semantic-dedup
+changes isolate and synchronize model caches, reject incomplete tokenization,
+coalesce repeated inputs, cap inference batches, serialize initialization, and
+apply risk protection for direct callers. The standard strategies keep semantic
+deduplication disabled, so this refresh establishes default-path regression
+coverage rather than semantic-model quality or throughput gains.
+
+The [semantic lexical-filter microbenchmark](semantic-candidates.json) compares
+exhaustive scanning with an exact posting index over 2,000 messages. Across three
+local repetitions, median seconds are 0.662→0.003 for disjoint vocabularies,
+0.399→0.011 for clustered text (39,000 candidate pairs), and 0.703→0.132 when all
+messages share a common word. Candidate outputs match exactly. Seeded differential
+tests also cover threshold zero, underflowing squared thresholds, and boundary
+values, retaining source order and tie breaking. Index construction is included;
+source text creation is excluded. This measures lexical filtering only, with no
+embedding inference or answer-quality claim. Source/script fingerprints are
+recorded. Reproduce with `python benchmarks/benchmark_semantic_candidates.py`.
+
+The [actual local semantic-model validation](local-semantic-validation.json)
+uses Xenova/all-MiniLM-L6-v2 revision
+`751bff37182d3f1213fa05d7196b954e230abad9` (90,387,606-byte ONNX weights).
+The model declares all three inputs, including token-type IDs. Attention-mask
+mean pooling replaces the former first-token embedding, following the
+[upstream model instructions](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2).
+Three 384-dimensional reference cases agree within 2.8e-17 after normalization;
+single/batched vectors agree in this run. A synthetic repeated-context case
+saves 51 estimated tokens and retains the latest user message. This is local
+model execution and pooling validation, not answer-quality or throughput evidence.
+Two actual-model adversarial cases expose the limits of similarity alone:
+allowed/not-allowed messages score cosine 0.976, and differing `REV_7331` /
+`REV_7332` tickets score 0.990. The former rule deletes both changed messages.
+The current exact-evidence veto preserves both while retaining the identical
+context saving. Ordered digit-bearing tokens and negation occurrences must
+match; this is a conservative check for these failure modes, not a general
+semantic equivalence test.
+Model/tokenizer/source/script fingerprints and dependency versions are recorded.
+Use `benchmarks/validate_semantic_model.py` with the pinned resources to reproduce.
+
+The [full semantic comparison](local-semantic-results.json) uses the 17-trace
+suite, two strategies, and three repetitions (34 points / 102 trials). Both
+standard and semantic-enabled Legroom retain all declared checks and exact
+invariants, with identical summed output of 14,165 estimated tokens: the optional
+pass adds no savings on this corpus. This is stronger coverage than the synthetic
+51-token duplicate demonstration and does not justify changing the default.
+The [eligibility comparison](semantic-eligibility-comparison.json) records
+unchanged scalar outcomes while avoiding unnecessary loading: 51→6 actual model
+loads and 12→6 inference calls. The remaining run scores 15 embedding inputs,
+12 usable and 3 unusable, and makes no replacements. Resources are fingerprinted
+before/after, inference is probed explicitly, and per-pipeline loading remains
+inside trial timing. No controlled throughput or downstream answer-quality
+claim follows. Reproduce with `benchmarks/run_semantic_benchmark.py` and the
+same pinned resources used for pooling validation.
+
+The preceding 17-trace main-suite refresh introduced compact text omission markers:
+`[{n} sentences omitted]` removes the former approximation prefix while retaining
+computed counts, gap positions, and selected sentences. It saves one estimated
+token per marker in the tested tokenizers, five summed output tokens for normal
+Legroom across the corpus (14,165→14,160). All 357 points retain their preceding
+task outcomes and invariant scores, and budget fit remains 3/17, 7/17, and 10/17.
+This is a small representation gain, not evidence of improved downstream answers.
+Separate source-fingerprinted semantic and ML runs retain their recorded scope.
+
+The 18th trace, `unicode_record_evidence`, covers 30 Japanese records with
+complete JSON-value round-trip checks. Direct Unicode serialization fixes ASCII
+escape inflation while retaining the existing record codec. The standalone
+sample improves from 1,143→583 estimated tokens; its full trace, including policy,
+tool framing, and query-pinned records, compresses 1,240→740 and fits the 75%
+target. All prior 17 traces retain their token counts, task outcomes, and
+invariants. The new snapshot records 378 points / 1,134 trials. Arabic and
+accented/decomposed values have regression coverage; no normalization is applied.
+Unpaired-surrogate inputs remain unchanged. The semantic comparison stays frozen
+to [its original 17 traces](semantic-evidence-suite-v1.json); select that manifest
+explicitly when reproducing it.
+
+Table run-length decisions now measure the actual compact serialization rather
+than spaced JSON. A 30-row regression with alternating groups of three repeated
+values falls from 156→137 encoded estimated tokens, with identical parsed cells,
+order, and multiplicity. CSV/TSV/pipe variants are covered. This improvement is
+outside the current corpus's row-run patterns: all 378 benchmark points retain
+their preceding token counts, task outcomes, and invariants in the latest
+source-fingerprinted refresh. It does not change reported budget-fit counts.
+
+The [record-field microbenchmark](record-field-detection.json) measures 2,000
+records with independently allocated strings. Direct typed comparisons replace
+repeated canonical serialization while retaining signed-zero/type distinctions.
+Nested constants improve from median 60.6→5.3 ms, with temporary peak allocation
+63.7→1.6 KB; scalar constants improve 8.79→0.68 ms and 6.25→1.07 KB. Quickly
+varying fields are slightly slower, 0.125→0.148 ms (0.97→1.07 KB). Input creation
+is excluded, three timing repetitions are recorded, and allocation is measured
+separately. This is field detection, not whole-pipeline or model throughput.
+Three hundred seeded differential groups match the prior algorithm, and the
+full 378-point refresh retains every trial's output hash as well as token and
+quality outcomes. Reproduce with `python benchmarks/benchmark_record_fields.py`.
+
+The [packing-allocation microbenchmark](record-packing-memory.json) defers the
+serialized fallback source until after matrix selection. Over 1,000-record
+cases and three repetitions, median temporary peak allocation falls from
+19.7→14.9 MB for constant values and 24.5→19.7 MB for varying values. Both paths
+use the same strict parser and packing logic; outputs and expanded records match.
+Input creation is excluded and the token cache is warmed before measurement.
+This is temporary allocation, not process RSS or throughput. The full 378-point
+benchmark retains all 1,134 trial output hashes, token counts, task outcomes,
+invariants, and budget outcomes. Reproduce with
+`python benchmarks/benchmark_record_packing_memory.py`.
+
+The 19th trace, `native_query_evidence`, asks an unspaced Chinese checksum
+question. Exact decimal/Latin fragments at Han/kana boundaries now become query
+signals, matching the existing source matcher without translation or general
+native-word segmentation. The standard pipeline retains the source checksum
+(1,314→709 tokens), while its query-unaware ablation drops it. The trace fits
+25%, 50%, and 75% targets at 169, 439, and 709 estimated tokens respectively.
+Chinese/Japanese identifier regressions reject longer numeric/identifier
+lookalikes. A golden replay answer is independently checked against the source
+line; the replay suite now has eight tasks, without any live model-answer claim.
+All previous 18 traces retain token/retention outcomes. The refreshed snapshot
+contains 399 points / 1,197 trials, with 19/19 Legroom retention passes and
+budget-fit counts 4/19, 8/19, and 12/19.
+
+Expected-term grading now recognizes complete ASCII identifiers at Han/kana
+script boundaries. Longer identifiers, embedded ASCII substrings, and identifiers
+present only in the active question remain excluded by regressions. This fixes
+a false negative where even the original Chinese checksum source failed an
+ASCII-identifier keyword check; the fixture now checks `ZQK_8841` directly while
+retaining its exact source-line check. The 399-point / 1,197-trial refresh retains
+all prior token, quality, invariant, budget, and output-hash outcomes. Evidence
+remains heuristic retention rather than downstream answer quality.
 
 The notes below predate this evaluation. Their “KV cache alignment” values are
 proxy metrics, not observed llama.cpp cache hits or measured prefill acceleration.
 Claims of runtime gains, correctness, or “SOTA” in those notes are unverified.
+
+The new `native_text_blocks` trace covers adjacent Responses-style output-text
+blocks, a pronoun-linked constraint, exact citation metadata, an input image,
+native function call/output items, and the current input-text query. Legroom uses
+1,007 of 1,698 estimated tokens while preserving all declared checks. Disabling
+query awareness uses 1,001 tokens but loses the linked constraint. The new trace
+fits all three budget targets; the denominator change does not show improved
+adherence on the older 14 traces. This remains evidence retention, not model
+answer quality.
+
+The `read_lifecycle_evidence` trace covers pending calls, explicit failures,
+overlapping reads, reused call IDs, unknown partial ranges, and a valid sequential
+reread. Its completed evidence stays exact while the sequential reread permits
+compression from 2,936 to 2,743 estimated tokens. It exceeds every tested budget
+rather than dropping that evidence. The additional trace changes the denominator
+from 15 to 16; the older traces retain their prior token counts and budget outcomes.
 
 ---
 

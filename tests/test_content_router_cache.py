@@ -101,3 +101,63 @@ def test_router_exposes_payload_capacity_and_bypasses_large_entries():
     assert router.get_stats()["cache_size"] == 0
     assert router.get_stats()["cache_payload_bytes"] == 0
     assert router.get_stats()["cache_max_bytes"] == 1
+
+
+def test_query_aware_router_does_not_construct_unused_cache_key(monkeypatch):
+    def unexpected_key(*args):
+        raise AssertionError("query-aware calls bypass cache-key construction")
+
+    monkeypatch.setattr('legroom.compressors.content_router._compression_cache_key', unexpected_key)
+    router = ContentRouter()
+    result = router.compress('Zephyr requires approval.', query_terms={'zephyr'})
+    assert result is not None
+    assert result.compressed == 'Zephyr requires approval.'
+    assert router.get_stats()['cache_size'] == 0
+
+
+def test_cache_key_fields_are_unambiguous_and_unicode_safe():
+    from legroom.compressors.content_router import _compression_cache_key
+
+    cases = [
+        ('ab', 'c', ''), ('a', 'bc', ''), ('a', 'b', 'c'),
+        ('a\x00b', 'c', ''), ('a', '\x00bc', ''),
+        ('é🦉"\\\n', 'model', 'hint'), ('e🦉"\\\n', 'model', 'hint'),
+    ]
+    keys = [_compression_cache_key(*case) for case in cases]
+    assert len(set(keys)) == len(cases)
+    assert keys == [_compression_cache_key(*case) for case in cases]
+
+
+@pytest.mark.parametrize('outcome', ['ml_compressor', 'ml_compressor_noop', 'ml_compressor_fallback'])
+def test_router_preserves_ml_attempt_diagnostics_through_selection_and_cache(outcome):
+    router = ContentRouter()
+    calls = []
+
+    class Sentences:
+        def compress(self, content, *args, **kwargs):
+            return CompressOutput('Selected source evidence with context.', 100, 20, 'text_compressor',
+                                  metadata={'selection_strategy': 'tfidf'})
+
+    class ML:
+        def compress(self, content, *args, **kwargs):
+            calls.append(content)
+            selected = outcome == 'ml_compressor'
+            return CompressOutput('Retained evidence.' if selected else content, 20, 5 if selected else 20,
+                                  outcome, metadata={'reason': 'measured result', 'windows': 1})
+
+    router._text_compressor = Sentences()
+    router._ml_compressor = ML()
+    cold = router.compress('Ordinary background discussion.')
+    attempt = cold.metadata['ml_pass']
+    assert attempt == {
+        'strategy': outcome, 'selected': outcome == 'ml_compressor', 'tokens_before': 20,
+        'tokens_after': 5 if outcome == 'ml_compressor' else 20,
+        'details': {'reason': 'measured result', 'windows': 1},
+    }
+    assert cold.metadata.get('selection_strategy') == (None if outcome == 'ml_compressor' else 'tfidf')
+    expected = dict(attempt['details'])
+    attempt['details']['reason'] = 'caller mutation'
+    warm = router.compress('Ordinary background discussion.')
+    assert warm.metadata['ml_pass']['details'] == expected
+    assert warm.metadata['ml_pass']['selected'] is (outcome == 'ml_compressor')
+    assert len(calls) == 1

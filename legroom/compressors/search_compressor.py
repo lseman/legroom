@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Iterable
 
-from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
+from ..analysis.query_relevance import query_evidence_indices
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -33,7 +33,7 @@ class SearchCompressor:
         accepted only when they save tokens over the original rows.
         """
         lines = content.split("\n")
-        evidence_terms = distinguishing_query_terms(lines, query_terms or set())
+        relevant = query_evidence_indices(lines, query_terms or set())
         result: list[str] = []
         path: str | None = None
         group: list[tuple[str, str, str]] = []
@@ -47,18 +47,28 @@ class SearchCompressor:
                 candidates.append("\n".join([
                     path, *[f"  {number}: {body}" for _, number, body in group],
                 ]))
+                # Leading display indentation adds tokens to every row without
+                # adding evidence. Keep both layouts and measure the actual
+                # model-token cost rather than assuming the compact one wins.
+                candidates.append("\n".join([
+                    path, *[f"{number}: {body}" for _, number, body in group],
+                ]))
                 prefix = self._common_prefix(body for _, _, body in group)
                 if prefix:
                     candidates.append("\n".join([
                         path, f"  # common: {prefix}…",
                         *[f"  {number}: …{body[len(prefix):]}" for _, number, body in group],
                     ]))
+                    candidates.append("\n".join([
+                        path, f"# common: {prefix}…",
+                        *[f"{number}: …{body[len(prefix):]}" for _, number, body in group],
+                    ]))
             result.append(min(candidates, key=lambda candidate: count_tokens(candidate, model)))
             group.clear()
 
-        for line in lines:
+        for index, line in enumerate(lines):
             match = _SEARCH_ROW.match(line)
-            if match is None or query_relevance(line, evidence_terms) > 0:
+            if match is None or index in relevant:
                 flush()
                 path = None
                 result.append(line)

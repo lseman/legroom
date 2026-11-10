@@ -92,3 +92,56 @@ def test_subprocess_runner_timeout_is_a_failed_task():
     )
     assert not result.passed
     assert result.details["runner_error"] == "timeout"
+
+
+@pytest.mark.parametrize('document,reason', [
+    ('{"score":1,"passed":false,"passed":true}', 'duplicate'),
+    ('{"score":1,"passed":true,"details":{"checks":0,"checks":10}}', 'duplicate'),
+    ('{"score":1,"passed":true,"details":{"value":NaN}}', 'nonstandard'),
+    ('{"score":1,"passed":true,"details":{"value":Infinity}}', 'nonstandard'),
+    ('{"score":1,"passed":true,"details":{"value":1e9999}}', 'finite'),
+])
+def test_subprocess_runner_rejects_ambiguous_or_nonfinite_json(document, reason):
+    runner = SubprocessTaskRunner((sys.executable, '-c', f'print({document!r})'), timeout_seconds=5)
+    with pytest.raises(TaskRunnerProtocolError, match=reason):
+        runner.run(TaskReplayRequest.from_fixture(_fixture(), _fixture().messages))
+
+
+@pytest.mark.parametrize('timeout', [float('nan'), float('inf'), float('-inf'), 0, -1, True])
+def test_subprocess_runner_requires_finite_positive_timeout(timeout):
+    with pytest.raises(ValueError, match='finite and positive'):
+        SubprocessTaskRunner((sys.executable, '-c', 'pass'), timeout_seconds=timeout)
+
+
+def test_runner_stops_stdout_flood_before_timeout():
+    import time
+
+    script = "import os\nwhile True: os.write(1, b'x' * 65536)"
+    runner = SubprocessTaskRunner((sys.executable, '-c', script), timeout_seconds=10)
+    started = time.monotonic()
+    with pytest.raises(TaskRunnerProtocolError, match='exceeded 1 MB'):
+        runner.run(TaskReplayRequest.from_fixture(_fixture(), _fixture().messages))
+    assert time.monotonic() - started < 5
+
+
+def test_runner_drains_large_stderr_and_retains_only_tail():
+    script = "import os,json\nos.write(2,b'x'*2000000+b'END_OF_DIAGNOSTICS')\nprint(json.dumps({'score':1,'passed':True}))"
+    runner = SubprocessTaskRunner((sys.executable, '-c', script), timeout_seconds=5)
+    result = runner.run(TaskReplayRequest.from_fixture(_fixture(), _fixture().messages))
+    assert result.passed
+    assert result.details['runner_stderr'].endswith('END_OF_DIAGNOSTICS')
+    assert len(result.details['runner_stderr']) <= 4000
+
+
+def test_runner_reports_invalid_utf8_as_protocol_error():
+    runner = SubprocessTaskRunner((sys.executable, '-c', "import os;os.write(1,b'\\xff')"))
+    with pytest.raises(TaskRunnerProtocolError, match='UTF-8'):
+        runner.run(TaskReplayRequest.from_fixture(_fixture(), _fixture().messages))
+
+
+def test_runner_passes_empty_argument_and_environment_value_verbatim():
+    script = "import json,os,sys; assert sys.argv[1] == ''; assert os.environ['CHECK'] == ''; json.dump({'score':1.0,'passed':True},sys.stdout)"
+    runner = SubprocessTaskRunner((sys.executable, '-c', script, ''), environment={'CHECK': ''})
+    fixture = _fixture()
+    result = runner.run(TaskReplayRequest.from_fixture(fixture, fixture.messages))
+    assert result.passed

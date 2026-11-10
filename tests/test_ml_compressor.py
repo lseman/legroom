@@ -50,6 +50,8 @@ def test_minimum_savings_is_acceptance_gate_not_score_percentile(scored_compress
     result = scored_compressor.compress(content)
     assert result.compressed == content
     assert result.strategy == "ml_compressor_noop"
+    assert result.metadata["reason"] == "minimum_savings_not_met"
+    assert result.metadata["removed_spans"] > 0
 
 
 def test_threshold_direction_and_no_inflation(scored_compressor):
@@ -298,3 +300,166 @@ def test_protected_messages_never_enter_content_compression(monkeypatch):
     assert result[0] == messages[0]
     assert result[2:] == messages[2:]
     assert result[1]["content"] == "compressed"
+
+
+def test_ml_pass_preserves_pronoun_linked_query_evidence(scored_compressor):
+    subject = 'Zephyr rollout is scheduled.'
+    continuation = 'Its destination remains the western archive.'
+    source = 'Routine background discussion continues.\n' * 40 + subject + ' ' + continuation
+    result = scored_compressor.compress(source, query_terms={'zephyr'})
+    assert subject in result.compressed
+    assert continuation in result.compressed
+    assert result.tokens_saved > 0
+
+
+def test_router_ml_final_pass_keeps_sentence_selection_protection(scored_compressor):
+    from legroom.compressors.content_router import ContentRouter
+
+    subject = 'Zephyr rollout is scheduled.'
+    continuation = 'Its destination remains the western archive.'
+    source = '\n'.join([
+        *['Routine background discussion continues every ordinary day.' for _ in range(40)],
+        subject + ' ' + continuation,
+    ])
+    router = ContentRouter(text_keep_ratio=0.5)
+    router._ml_compressor = scored_compressor
+    result = router.compress(source, query_terms={'zephyr'})
+    assert result.strategy == 'ml_compressor'
+    assert subject in result.compressed
+    assert continuation in result.compressed
+    assert result.tokens_saved > 0
+
+
+def test_ml_cascade_cannot_reclassify_earlier_query_evidence_as_background(scored_compressor):
+    from legroom.compressors.content_router import ContentRouter
+
+    evidence = 'Zephyr destination remains the western archive.'
+    source = '\n'.join(['Routine status discussion continues every ordinary day.'] * 50 + [evidence] * 10)
+    router = ContentRouter(text_keep_ratio=0.2)
+    router._ml_compressor = scored_compressor
+    selected = router._text_compressor.compress(source, query_terms={'zephyr', 'status'})
+    assert selected.compressed.count(evidence) == 10
+    result = router.compress(source, query_terms={'zephyr', 'status'})
+    assert result.compressed.count(evidence) == 10
+
+
+def test_native_block_continuation_protection_survives_ml(scored_compressor):
+    from legroom import CompressConfig
+    from legroom.runtime.pipeline import CompressPhase
+
+    constraint = 'Its destination remains the western archive.'
+    phase = CompressPhase(text_keep_ratio=0.5)
+    phase._router._ml_compressor = scored_compressor
+    messages = [
+        {'role': 'assistant', 'content': [
+            {'type': 'output_text', 'text': 'Zephyr rollout is scheduled.'},
+            {'type': 'output_text', 'text': constraint + '\n' + 'Routine background discussion continues every ordinary day.\n' * 40},
+        ]},
+        {'role': 'user', 'content': 'Find Zephyr.'},
+    ]
+    result = phase.apply(messages, CompressConfig(protect_recent=0))
+    text = result[0]['content'][1]['text']
+    assert constraint in text
+    assert ' chars omitted]' in text
+    assert len(text) < len(messages[0]['content'][1]['text'])
+
+
+def test_explicit_protection_retains_backward_reference_chain(scored_compressor):
+    anchor = 'Zephyr replica is configured for disaster recovery.'
+    chain = ['It remains read-only.', 'Its key rotation requires operator approval.']
+    source = '\n'.join([anchor, *chain, 'Routine background discussion continues. ' * 80])
+    result = scored_compressor.compress(source, protected_sentences={anchor})
+    assert anchor in result.compressed
+    assert all(sentence in result.compressed for sentence in chain)
+    assert result.tokens_saved > 0
+
+
+@pytest.mark.parametrize('negation', [
+    "can't", "isn't", "aren't", "wasn't", "weren't", "won't", "wouldn't",
+    "shouldn't", "couldn't", "hasn't", "haven't", "hadn't", "doesn't", "didn't",
+    'can\u2019t', 'isn\u2019t', 'shouldn\u2019t', 'mustn\u2019t', 'DON\u2019T', 'WON\u2019T',
+])
+def test_negative_contractions_survive_low_confidence_span_deletion(scored_compressor, negation):
+    content = ('Routine explanatory background discussion ' * 30 + negation + ' ' +
+               'ordinary surrounding contextual description ' * 30)
+    result = scored_compressor.compress(content)
+    assert negation in result.compressed
+    assert result.tokens_saved > 0
+
+
+@pytest.mark.parametrize('field', [
+    'retention_threshold', 'min_compression_ratio', 'min_run_length', 'max_sequence_length', 'window_overlap',
+])
+@pytest.mark.parametrize('value', [True, False, None, '1', float('nan'), float('inf')])
+def test_invalid_numeric_configuration_never_loads_model(monkeypatch, field, value):
+    def unexpected_load(self):
+        pytest.fail('invalid configuration reached model loading')
+
+    monkeypatch.setattr(MLTextCompressor, '_load_model', unexpected_load)
+    with pytest.raises(ValueError, match=field):
+        MLTextCompressor(**{field: value})
+
+
+@pytest.mark.parametrize('field,value', [
+    ('min_run_length', 1.5), ('max_sequence_length', 8192.0), ('window_overlap', 64.0),
+])
+def test_fractional_or_float_window_configuration_rejected(monkeypatch, field, value):
+    monkeypatch.setattr(MLTextCompressor, '_load_model', lambda self: pytest.fail('model loading reached'))
+    with pytest.raises(ValueError, match=field):
+        MLTextCompressor(**{field: value})
+
+
+def test_valid_numeric_boundaries_reach_model_loading(monkeypatch):
+    monkeypatch.setattr(module, '_HAS_ML', True)
+    loaded = []
+    monkeypatch.setattr(MLTextCompressor, '_load_model', lambda self: loaded.append(self))
+    for threshold in (0, 1):
+        compressor = MLTextCompressor(
+            retention_threshold=threshold, min_compression_ratio=0, min_run_length=1,
+            max_sequence_length=4, window_overlap=0,
+        )
+        assert loaded[-1] is compressor
+    assert len(loaded) == 2
+
+
+def test_noop_diagnostics_explain_protection_of_low_score_tokens(scored_compressor):
+    result = scored_compressor.compress('not ' * 100)
+    assert result.strategy == 'ml_compressor_noop'
+    assert result.metadata == {
+        'reason': 'no_saving_spans', 'windows': 1, 'scored_tokens': 100,
+        'low_score_tokens': 100, 'protected_low_score_tokens': 100, 'removed_spans': 0,
+    }
+
+
+def test_short_neutral_marker_makes_small_low_confidence_span_profitable(scored_compressor):
+    content = 'ordinary context repeats with explanatory words and routine background discussion'
+    result = scored_compressor.compress(content)
+    assert result.strategy == 'ml_compressor'
+    assert result.tokens_saved > 0
+    assert result.compressed.strip() == f'[{len(content)} chars omitted]'
+    assert result.metadata['removed_spans'] == 1
+
+
+@pytest.mark.parametrize('offsets', [
+    [(0, 20), (40, 60), (20, 40), (60, 80)],
+    [(0, 40), (20, 30), (40, 60), (60, 80)],
+    [(0.0, 20), (20, 40), (40, 60), (60, 80)],
+    [(False, 20), (20, 40), (40, 60), (60, 80)],
+])
+def test_nonmonotonic_or_noninteger_offsets_retain_original_source(scored_compressor, offsets):
+    content = 'Original evidence and background explanation. ' * 30
+    scored_compressor._score = lambda _: (offsets, [0.1] * len(offsets), 1)
+    result = scored_compressor.compress(content)
+    assert result.strategy == 'ml_compressor_fallback'
+    assert result.compressed == content
+    assert result.tokens_saved == 0
+    assert result.metadata['reason'] == 'inference_or_reconstruction_failed'
+
+
+def test_discourse_prefixed_reference_is_preserved_by_ml_pass(scored_compressor):
+    anchor = 'Zephyr is enabled.'
+    constraint = 'However, it must remain read-only under every operating condition.'
+    source = '\n'.join([anchor, constraint, 'Routine background explanation. ' * 80])
+    result = scored_compressor.compress(source, query_terms={'zephyr'})
+    assert constraint in result.compressed
+    assert result.tokens_saved > 0

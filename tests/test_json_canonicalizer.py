@@ -42,11 +42,11 @@ class TestCanonicalizeValue:
         assert list(result["z"].keys()) == ["a", "b"]
         assert list(result["a"].keys()) == ["x", "y"]
 
-    def test_float_to_int_normalization(self, canonicalizer):
+    def test_float_type_preservation(self, canonicalizer):
         """Floats that are mathematically integers should become ints."""
-        assert canonicalizer._canonicalize_value(1.0) == 1
-        assert canonicalizer._canonicalize_value(0.0) == 0
-        assert canonicalizer._canonicalize_value(-5.0) == -5
+        assert type(canonicalizer._canonicalize_value(1.0)) is float
+        assert type(canonicalizer._canonicalize_value(0.0)) is float
+        assert type(canonicalizer._canonicalize_value(-5.0)) is float
         # Non-integer floats should stay as floats
         assert canonicalizer._canonicalize_value(1.5) == 1.5
         assert canonicalizer._canonicalize_value(-3.14) == -3.14
@@ -94,12 +94,11 @@ class TestRoundTrip:
         parsed = json.loads(serialized)
         assert parsed == original
 
-    def test_roundtrip_float_to_int(self):
-        """1.0 canonicalized to 1 should parse back to the same number."""
+    def test_roundtrip_preserves_float_type(self):
+        """Roundtripping an integral float must retain its floating-point type."""
         canonicalizer = JsonCanonicalizer()
-        assert canonicalizer._canonicalize_value(1.0) == 1
-        # 1 (int) and 1.0 (float) are equal in JSON
-        assert json.loads(json.dumps(1)) == json.loads(json.dumps(1.0))
+        assert type(canonicalizer._canonicalize_value(1.0)) is float
+        assert type(json.loads(json.dumps(canonicalizer._canonicalize_value(1.0)))) is float
 
 
 # ── JSON span finding ────────────────────────────────────────────────
@@ -181,12 +180,12 @@ class TestCanonicalizeText:
         assert '  ' not in result
 
     def test_numeric_normalization(self, canonicalizer):
-        """1.0 should become 1, 1.5 should stay."""
+        """Both integral and fractional float values keep their types."""
         text = '{"float_int": 1.0, "float_val": 1.5, "int": 42}'
         result, count = canonicalizer._canonicalize_text(text)
         assert count == 1
         data = json.loads(result)
-        assert isinstance(data["float_int"], int)
+        assert isinstance(data["float_int"], float)
         assert data["float_int"] == 1
         assert isinstance(data["float_val"], float)
         assert data["float_val"] == 1.5
@@ -303,13 +302,13 @@ class TestKvCacheBenefit:
         # Both should have sorted keys
         assert canon_a_str == '{"name":"test","value":42}'
 
-    def test_numeric_normalization_benefit(self):
-        """1.0 and 1 tokenize differently; canonicalization fixes this."""
+    def test_numeric_types_remain_distinct(self):
+        """Integral floats and integers retain distinct serialized forms."""
         canonicalizer = JsonCanonicalizer()
         val_1_float = canonicalizer._canonicalize_value(1.0)
         val_1_int = canonicalizer._canonicalize_value(1)
         assert val_1_float == val_1_int == 1
-        assert json.dumps(val_1_float) == json.dumps(val_1_int)
+        assert json.dumps(val_1_float) != json.dumps(val_1_int)
 
 
 # ── Edge cases ───────────────────────────────────────────────────────
@@ -454,8 +453,8 @@ class TestToolCallCanonicalization:
         assert r1.messages[0]["tool_calls"][0]["function"]["arguments"] == \
                r2.messages[0]["tool_calls"][0]["function"]["arguments"]
 
-    def test_tool_call_float_to_int(self, canonicalizer):
-        """Floats that are integers should become ints."""
+    def test_tool_call_float_type_preserved(self, canonicalizer):
+        """Integral floats retain their types."""
         messages = [
             {
                 "role": "assistant",
@@ -470,9 +469,9 @@ class TestToolCallCanonicalization:
         ]
         result = canonicalizer.canonicalize(messages, backend="llama_cpp")
         args = result.messages[0]["tool_calls"][0]["function"]["arguments"]
-        # 1.0 → 1 (int), 2.0 → 2 (int)
+        # Float literals remain float literals.
         assert "1" in args and "2" in args
-        assert "1.0" not in args and "2.0" not in args
+        assert "1.0" in args and "2.0" in args
 
     def test_tool_call_multiple_calls(self, canonicalizer):
         """Handle multiple tool calls in one message."""
@@ -487,8 +486,8 @@ class TestToolCallCanonicalization:
         ]
         result = canonicalizer.canonicalize(messages, backend="llama_cpp")
         assert result.tool_call_canonicalized == 2
-        assert result.messages[0]["tool_calls"][0]["function"]["arguments"] == '{"a":2,"z":1}'
-        assert result.messages[0]["tool_calls"][1]["function"]["arguments"] == '{"x":4,"y":3}'
+        assert result.messages[0]["tool_calls"][0]["function"]["arguments"] == '{"a":2.0,"z":1.0}'
+        assert result.messages[0]["tool_calls"][1]["function"]["arguments"] == '{"x":4.0,"y":3.0}'
 
     def test_tool_call_no_arguments(self, canonicalizer):
         """Handle tool calls without arguments."""
@@ -626,3 +625,70 @@ class TestSpanScannerBounds:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_embedded_json_and_arguments_preserve_literal_values(canonicalizer):
+    source = '{ "z": [1.0,-0.0,1e-9999,0.12345678901234567890123456789], "a": " /srv/two  spaces/file.txt " }'
+    expected = '{"a":" /srv/two  spaces/file.txt ","z":[1.0,-0.0,1e-9999,0.12345678901234567890123456789]}'
+    text, count = canonicalizer._canonicalize_text('Café ' + source + ' end')
+    assert text == 'Café ' + expected + ' end'
+    assert count == 1
+    function = {'name': 'write', 'arguments': source}
+    assert canonicalizer._canonicalize_function_args(function) == 1
+    assert function['arguments'] == expected
+
+
+@pytest.mark.parametrize('source', [
+    '{"z":1,"z":2}', '{"value":NaN}', '{"value":Infinity}', '{"value":1e9999}',
+])
+def test_ambiguous_json_spans_and_arguments_remain_unchanged(canonicalizer, source):
+    text, count = canonicalizer._canonicalize_text('Before ' + source + ' after')
+    assert text == 'Before ' + source + ' after'
+    assert count == 0
+    function = {'arguments': source}
+    assert canonicalizer._canonicalize_function_args(function) == 0
+    assert function['arguments'] == source
+
+
+def test_malformed_tool_call_siblings_stay_in_place_during_canonicalization(canonicalizer):
+    from copy import deepcopy
+
+    calls = [None, 'opaque', [], {'id': 'valid', 'function': {'name': 'write', 'arguments': '{ "z": 1, "a": 2 }'}}]
+    messages = [{'role': 'assistant', 'tool_calls': calls}]
+    original = deepcopy(messages)
+    result = canonicalizer.canonicalize(messages, backend='llama_cpp')
+    assert result.messages[0]['tool_calls'][:3] == calls[:3]
+    assert result.messages[0]['tool_calls'][3]['function']['arguments'] == '{"a":2,"z":1}'
+    assert messages == original
+
+
+@pytest.mark.parametrize('source', [
+    'PAYLOAD = \'  {"zebra_field":1,"apple_field":2,"other_field":3}  \'\n',
+    'const payload = {"zebra_field":1,"apple_field":2,"other_field":3};',
+    '```python\nPAYLOAD = \' {"zebra_field":1,"apple_field":2,"other_field":3} \'\n```',
+    'Literal ` {"zebra_field":1,"apple_field":2,"other_field":3} ` remains exact.',
+    'Literal \' {"zebra_field":1,"apple_field":2,"other_field":3} \' remains exact.',
+])
+def test_json_looking_source_literals_are_not_canonicalized(canonicalizer, source):
+    assert canonicalizer._canonicalize_text(source) == (source, 0)
+
+
+def test_unquoted_json_after_a_quoted_region_is_still_canonicalized(canonicalizer):
+    literal = '\' {"zebra_field":1,"apple_field":2,"other_field":3} \''
+    source = literal + ' Actual data: {"zebra_field":1,"apple_field":2,"other_field":3}'
+    actual, count = canonicalizer._canonicalize_text(source)
+    assert actual.startswith(literal)
+    assert actual.endswith('{"apple_field":2,"other_field":3,"zebra_field":1}')
+    assert count == 1
+
+
+def test_code_fence_markers_inside_a_line_do_not_expose_literal_json(canonicalizer):
+    source = '```text\nThe marker ``` is literal here.\n{"zebra_field":1,"apple_field":2,"other_field":3}\n```'
+    assert canonicalizer._canonicalize_text(source) == (source, 0)
+
+
+def test_apostrophes_in_prose_do_not_hide_unquoted_json(canonicalizer):
+    source = 'Here\'s data: {"zebra_field":1,"apple_field":2,"other_field":3}'
+    actual, count = canonicalizer._canonicalize_text(source)
+    assert actual == 'Here\'s data: {"apple_field":2,"other_field":3,"zebra_field":1}'
+    assert count == 1

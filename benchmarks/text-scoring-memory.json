@@ -1,0 +1,47 @@
+{
+  "after_bounded_document_word_sharing": {
+    "diverse": {
+      "peak_bytes": 19448786,
+      "scores_sha256": "3edc1a49f50f9aba5b38129a15ca45ad7a3d0dab248e1c3545c92abc96e049c0",
+      "seconds": 0.047175863990560174
+    },
+    "repeated": {
+      "peak_bytes": 8524094,
+      "scores_sha256": "e45430366085bf7d222bcec482565e54d5fd9327d01aa9deac1625abf6071f8a",
+      "seconds": 0.06824536398926284
+    }
+  },
+  "before": {
+    "diverse": {
+      "peak_bytes": 19448306,
+      "scores_sha256": "3edc1a49f50f9aba5b38129a15ca45ad7a3d0dab248e1c3545c92abc96e049c0",
+      "seconds": 0.044979162004892714
+    },
+    "repeated": {
+      "peak_bytes": 20055254,
+      "scores_sha256": "e45430366085bf7d222bcec482565e54d5fd9327d01aa9deac1625abf6071f8a",
+      "seconds": 0.06639505700150039
+    }
+  },
+  "mmr": {
+    "after": {
+      "peak_bytes": 546195,
+      "seconds": 0.010428114997921512,
+      "selected_sha256": "0761fbfbc07dee0c04e57084ec08853a2d43beb6f22adfa04a166759bb36d01d"
+    },
+    "before": {
+      "peak_bytes": 5353842,
+      "seconds": 0.013201930996729061,
+      "selected_sha256": "0761fbfbc07dee0c04e57084ec08853a2d43beb6f22adfa04a166759bb36d01d"
+    },
+    "protected_sentences": 1000,
+    "requested_selection": 4000,
+    "sentences": 50000
+  },
+  "peak_measurement": "tracemalloc with garbage collection before each run",
+  "python": "3.14.8",
+  "reproduction_command": "python benchmarks/benchmark_text_scoring.py",
+  "scope": "local sentence-scoring microbenchmark; excludes source strings and downstream model quality",
+  "sentences_per_case": 20000,
+  "timing_measurement": "one local run without tracemalloc; observational, not a throughput claim"
+}

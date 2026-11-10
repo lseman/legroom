@@ -623,6 +623,7 @@ async def test_proxy_compresses_stale_read_then_retrieves_exact_original_end_to_
         {"role": "assistant", "tool_calls": [{"id": "edit", "type": "function", "function": {
             "name": "Edit", "arguments": json.dumps({"file_path": "ledger.py"}),
         }}]},
+        {"role": "tool", "tool_call_id": "edit", "content": "Edit completed."},
         {"role": "user", "content": "Review the edit."},
     ]
     forwarded = []
@@ -720,7 +721,7 @@ async def test_proxy_budget_counts_actual_outbound_content(scenario):
             "parameters": {"type": "object"},
         }}]
     if scenario == "opaque":
-        messages.insert(1, {"type": "function_call_output", "call_id": "c1", "output": "Opaque evidence. " * 1000})
+        messages.insert(1, {"type": "reasoning", "encrypted_content": "Opaque evidence. " * 1000})
     proxy = LegroomProxy(
         target_url="https://upstream.test", target_budget=100,
         mode="cache" if scenario == "frozen" else "token",
@@ -834,7 +835,13 @@ def test_budget_policy_rejects_invalid_combinations(options):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", ["[]", "null", "17", '"text"', '{"hash": []}', '{"hash": {}}', '{"hash": ""}', "not JSON"])
+@pytest.mark.parametrize("arguments", [
+    "[]", "null", "17", '"text"', '{"hash": []}', '{"hash": {}}', '{"hash": ""}', "not JSON",
+    '{"hash":"abc123","hash":"def456"}', '{"hash":"abc123","extra":NaN}',
+    '{"hash":"abc123","extra":Infinity}', '{"hash":"ABC123"}',
+    json.dumps({"hash": "a" * 65}), '{"hash":"abc123xyz"}',
+    pytest.param('{"hash":"abc123","extra":' + '[' * 20000 + '0' + ']' * 20000 + '}', id='excessive-nesting'),
+])
 async def test_ccr_malformed_arguments_produce_valid_tool_error_turn(arguments):
     captured = []
 
@@ -1147,3 +1154,250 @@ async def test_streaming_request_releases_retrieval_lease_on_completion(monkeypa
     assert tracked.closes == 1
     assert proxy._compression_store.get_stats()["leased_entries"] == 0
     assert proxy._metrics.inflight == 0
+
+
+@pytest.mark.asyncio
+async def test_responses_proxy_compresses_native_function_output_and_preserves_envelope():
+    from legroom.compressors.smart_crusher import expand_records
+
+    records = [{'account': i, 'policy': 'Complete audit review is required before deployment approval.'} for i in range(100)]
+    source = json.dumps(records)
+    call = {'type': 'function_call', 'call_id': 'lookup_1', 'name': 'lookup', 'arguments': '{}'}
+    opaque = {'type': 'reasoning', 'encrypted_content': 'opaque-retained-evidence'}
+    body = {'model': 'gpt-4o', 'input': [opaque, call,
+            {'type': 'function_call_output', 'call_id': 'lookup_1', 'output': source},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Find account 73.'}]}]}
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test', mode='token')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(json.dumps(body).encode(), path='/v1/responses'))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    forwarded = captured[0]['input']
+    assert forwarded[0] == opaque
+    assert forwarded[1] == call
+    assert set(forwarded[2]) == {'type', 'call_id', 'output'}
+    assert len(forwarded[2]['output']) < len(source)
+    assert json.loads(expand_records(forwarded[2]['output'])) == records
+    assert forwarded[-1] == body['input'][-1]
+    assert 'tools' not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_invalid_retrieval_arguments_do_not_disrupt_valid_sibling_calls():
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}'))
+
+    proxy = LegroomProxy()
+    proxy._compression_store.store('Exact retrieved evidence.', '', explicit_hash='abc123')
+    calls = [
+        {'id': 'invalid', 'type': 'function', 'function': {'name': 'ccr_retrieve', 'arguments': '{"hash":"abc123","hash":"def456"}'}},
+        {'id': 'valid', 'type': 'function', 'function': {'name': 'ccr_retrieve', 'arguments': '{"hash":"abc123"}'}},
+    ]
+    document = {'choices': [{'finish_reason': 'tool_calls', 'message': {'role': 'assistant', 'tool_calls': calls}}]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        await proxy._resolve_ccr_retrieve_loop(
+            client, {'messages': []}, document, [], httpx.Response(200), 'https://upstream.test',
+        )
+    assert len(captured) == 1
+    results = captured[0]['messages'][-2:]
+    assert [result['tool_call_id'] for result in results] == ['invalid', 'valid']
+    assert 'Invalid ccr_retrieve arguments' in results[0]['content']
+    assert results[1]['content'] == 'Exact retrieved evidence.'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/responses'])
+@pytest.mark.parametrize('body', [
+    b'{"model":"first","model":"second"}',
+    b'{"messages":[],"metadata":{"label":"first","label":"second"}}',
+    b'{"messages":[],"temperature":NaN}',
+    b'{"messages":[],"temperature":Infinity}',
+    b'{"messages":[],"temperature":-Infinity}',
+    b'{"messages":[],"temperature":1e9999}',
+    '{"messages":[]}'.encode('utf-16'),
+])
+async def test_proxy_rejects_ambiguous_or_nonfinite_json_before_forwarding(path, body):
+    async def unexpected(request):
+        pytest.fail('invalid JSON reached upstream')
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(unexpected))
+    try:
+        response = await proxy._handle_request(_request(body, path=path))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 400
+    assert json.loads(response.body)['error']['type'] == 'invalid_request'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bom', [b'', b'\xef\xbb\xbf'])
+@pytest.mark.parametrize('evidence', [
+    '{"key":"first","key":"second","value":NaN}',
+    r'Literal \ud800 marker', '\U0001f600',
+])
+async def test_proxy_strict_parsing_preserves_json_looking_message_text_and_signed_zero(bom, evidence):
+    document = {'model': 'gpt-4o', 'messages': [{'role': 'user', 'content': evidence}], 'temperature': -0.0}
+    original = bom + json.dumps(document).encode()
+    captured = []
+
+    async def upstream(request):
+        captured.append(await request.aread())
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1', compress_context=False)
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(original))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    assert captured == [original]
+    assert json.loads(captured[0])['messages'][0]['content'] == evidence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('body', [b'{"value":' + b'9' * 10000 + b'}', b'[' * 2000 + b'0' + b']' * 2000],
+                         ids=['oversized_integer', 'excessive_nesting'])
+async def test_proxy_json_parser_resource_limits_return_client_error(body):
+    proxy = LegroomProxy(target_url='https://upstream.test/v1')
+    response = await proxy._handle_request(_request(body))
+    assert response.status_code == 400
+    assert json.loads(response.body)['error']['type'] == 'invalid_request'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/responses'])
+@pytest.mark.parametrize('body', [
+    b'{"messages":[{"role":"assistant","content":"\\ud800 background text"}]}',
+    b'{"input":[{"role":"user","content":[{"type":"input_text","text":"\\udfff"}]}]}',
+    b'{"metadata":{"\\ud800":"label"}}',
+    b'{"metadata":{"labels":["\\udfff"]}}',
+])
+async def test_proxy_rejects_lone_surrogates_before_text_hashing_or_forwarding(path, body):
+    async def unexpected(request):
+        pytest.fail('invalid Unicode reached upstream')
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(unexpected))
+    try:
+        response = await proxy._handle_request(_request(body, path=path))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 400
+    assert json.loads(response.body)['error']['type'] == 'invalid_request'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('opaque', [
+    {'role': [], 'content': 'opaque role'}, {'role': {}, 'content': 'opaque role'},
+    {'type': [], 'role': 'assistant', 'content': 'opaque type'},
+    {'type': {}, 'role': 'assistant', 'content': 'opaque type'},
+])
+async def test_responses_budget_preserves_opaque_items_with_unrecognized_field_shapes(opaque):
+    original = {'model': 'gpt-4o', 'input': [
+        opaque, {'role': 'assistant', 'content': 'Routine background discussion.\n' * 80},
+        {'role': 'user', 'content': 'Summarize.'},
+    ]}
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1', target_budget=1000)
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(json.dumps(original).encode(), path='/v1/responses'))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    assert captured[0]['input'][0] == opaque
+    assert captured[0]['input'][-1] == original['input'][-1]
+    assert len(captured[0]['input']) == len(original['input'])
+    assert len(captured[0]['input'][1]['content']) < len(original['input'][1]['content'])
+
+
+@pytest.mark.asyncio
+async def test_llama_schema_sorting_preserves_float_defaults_and_negative_zero():
+    import math
+
+    body = {'model': 'local', 'messages': [{'role': 'user', 'content': 'Inspect the tool.'}],
+            'tools': [{'type': 'function', 'function': {'parameters': {
+                'type': 'object', 'properties': {'value': {'default': -0.0, 'maximum': 1.0, 'type': 'number'}},
+            }, 'name': 'measure'}}]}
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1', backend='llama_cpp')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(json.dumps(body).encode()))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    value = captured[0]['tools'][0]['function']['parameters']['properties']['value']
+    assert type(value['maximum']) is float
+    assert type(value['default']) is float
+    assert math.copysign(1, value['default']) == -1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path,field', [('/v1/chat/completions', 'messages'), ('/v1/responses', 'input')])
+async def test_llama_proxy_preserves_literal_identifiers_timestamps_and_checksums(path, field):
+    source = ('Request 550e8400-e29b-41d4-a716-446655440000 at 2026-08-21T09:00:19Z '
+              'has checksum 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.')
+    body = {'model': 'local', field: [{'role': 'assistant', 'content': source},
+                                    {'role': 'user', 'content': 'What was recorded?'}]}
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1', backend='llama_cpp')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(json.dumps(body).encode(), path=path))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    assistant = next(message for message in captured[0][field] if message.get('role') == 'assistant')
+    assert assistant['content'] == source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path,field', [('/v1/chat/completions', 'messages'), ('/v1/responses', 'input')])
+async def test_llama_proxy_preserves_literal_source_coordinates(path, field):
+    source = 'Location src/main.py:42 uses items[7] during step 3.'
+    body = {'model': 'local', field: [{'role': 'assistant', 'content': source},
+                                    {'role': 'user', 'content': 'What was reported?'}]}
+    captured = []
+
+    async def upstream(request):
+        captured.append(json.loads(await request.aread()))
+        return httpx.Response(200, stream=_BytesStream(b'{"ok":true}'))
+
+    proxy = LegroomProxy(target_url='https://upstream.test/v1', backend='llama_cpp')
+    proxy.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        response = await proxy._handle_request(_request(json.dumps(body).encode(), path=path))
+    finally:
+        await proxy.app.state.http_client.aclose()
+    assert response.status_code == 200
+    assistant = next(message for message in captured[0][field] if message.get('role') == 'assistant')
+    assert assistant['content'] == source

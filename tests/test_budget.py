@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from legroom.analysis.budget import (
     BudgetCompressor,
     BudgetResult,
@@ -269,7 +271,7 @@ def test_retries_use_original_evidence_and_keep_best_candidate(monkeypatch):
     from legroom.analysis.tokenizer import count_tokens_messages
     from legroom.runtime.config import CompressResult
 
-    messages = [{"role": "user", "content": "evidence " * 100}]
+    messages = [{"role": "assistant", "content": "evidence " * 100}]
     original_tokens = count_tokens_messages(messages)
     seen = []
 
@@ -279,7 +281,7 @@ def test_retries_use_original_evidence_and_keep_best_candidate(monkeypatch):
         config.ml_model_path = "mutated candidate"
         tokens = [80, 90, 85][len(seen) - 1]
         return CompressResult(
-            [{"role": "user", "content": str(tokens)}], original_tokens, tokens,
+            [{"role": "assistant", "content": str(tokens)}], original_tokens, tokens,
             original_tokens - tokens, [f"candidate_{tokens}"],
             metadata={"phase_reports": [tokens]},
         )
@@ -420,3 +422,267 @@ def test_aggressiveness_does_not_raise_strict_caller_ratio():
     config = CompressConfig(text_keep_ratio=0.00001)
     adjusted = BudgetCompressor()._apply_aggressiveness(config, 1.0)
     assert 0 < adjusted.text_keep_ratio <= config.text_keep_ratio
+
+
+@pytest.mark.parametrize('field', ['target_budget', 'min_budget', 'max_iterations'])
+@pytest.mark.parametrize('value', [True, 1.5, float('nan'), float('inf'), '100'])
+def test_budget_configuration_requires_positive_integers(field, value):
+    with pytest.raises(ValueError, match='positive integer'):
+        BudgetCompressor(**{field: value})
+
+
+def test_native_block_budget_retries_preserve_query_evidence_and_media():
+    from copy import deepcopy
+
+    source = '\n'.join(
+        f'Archive row {i} records an ordinary completed checkpoint with checksum digest_{i:04d}.' for i in range(2000)
+    )
+    evidence = source.splitlines()[-1]
+    image = {'type': 'input_image', 'image_url': 'opaque-image-reference'}
+    messages = [
+        {'role': 'assistant', 'content': [{'type': 'output_text', 'text': source}, image]},
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Find digest_1999.'}]},
+    ]
+    original = deepcopy(messages)
+    result = compress_with_budget(
+        messages, target_budget=240, min_budget=1,
+        config=CompressConfig(protect_recent=0, ccr_enabled=False),
+    )
+    assert result.budget_met
+    assert result.tokens_after <= 240
+    assert len(result.metadata['budget_attempts']) > 1
+    assert evidence in result.messages[0]['content'][0]['text']
+    assert result.messages[0]['content'][1] == image
+    assert result.messages[-1] == messages[-1]
+    assert messages == original
+
+
+def test_budget_path_rejects_unknown_overrides_without_mutating_config():
+    config = CompressConfig(protect_recent=3)
+    with pytest.raises(ValueError, match='protect_recnet'):
+        compress_with_budget([{'role': 'user', 'content': 'request'}], config=config, protect_recnet=0)
+    assert config.protect_recent == 3
+    with pytest.raises(ValueError, match='__dict__'):
+        compress_with_budget([], **{'__dict__': {}})
+
+
+@pytest.mark.parametrize('name', ['text_keep_ratio', 'retention_threshold', 'size_bias'])
+@pytest.mark.parametrize('value', [True, '0.5', None, float('nan'), float('inf'), -float('inf'), 10**400])
+@pytest.mark.parametrize('override', [False, True])
+def test_budget_rejects_invalid_retry_controls_before_work(monkeypatch, name, value, override):
+    import legroom.analysis.budget as module
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('invalid controls must fail before tokenization or compression')
+
+    monkeypatch.setattr(module, 'count_tokens_messages', unexpected)
+    monkeypatch.setattr(module, 'compress', unexpected)
+    config = CompressConfig()
+    original = dict(vars(config))
+    kwargs = {name: value} if override else {}
+    if not override:
+        setattr(config, name, value)
+    with pytest.raises(ValueError, match=name):
+        BudgetCompressor(target_budget=100, min_budget=1).compress([], config=config, **kwargs)
+    if override:
+        assert vars(config) == original
+    else:
+        assert getattr(config, name) is value
+
+
+@pytest.mark.parametrize('name,value', [
+    ('text_keep_ratio', -0.1), ('text_keep_ratio', 1.1),
+    ('retention_threshold', -0.1), ('retention_threshold', 1.1),
+    ('size_bias', 0), ('size_bias', -0.1),
+])
+def test_budget_rejects_out_of_range_retry_controls(name, value):
+    with pytest.raises(ValueError, match=name):
+        BudgetCompressor().compress([], **{name: value})
+
+
+def test_budget_publishes_only_selected_retry_retrieval_references(monkeypatch):
+    import legroom.analysis.budget as module
+    from legroom.ccr.compression_store import CompressionStore
+    from legroom.runtime.config import CompressResult
+
+    store = CompressionStore(max_entries=1)
+    existing = store.store('Existing original.', 'old')
+    keys = []
+
+    def candidate(messages, *, compression_store, **kwargs):
+        assert compression_store is not store
+        assert store.retrieve(existing) == 'Existing original.'
+        index = len(keys)
+        key = compression_store.store(f'Candidate original {index}.', 'short')
+        keys.append(key)
+        return CompressResult(
+            [{'role': 'assistant', 'content': f'Retrieve hash={key}'}],
+            1000, 30 + index * 10, 970 - index * 10, ['candidate'],
+            metadata={'ccr_hashes': [key]},
+        )
+
+    monkeypatch.setattr(module, 'compress', candidate)
+    result = BudgetCompressor(target_budget=1, min_budget=1).compress(
+        [{'role': 'assistant', 'content': 'source ' * 1000}], compression_store=store,
+    )
+    assert len(keys) == 3
+    assert result.tokens_after == 30
+    assert result.metadata['ccr_hashes'] == [keys[0]]
+    assert store.retrieve(keys[0]) == 'Candidate original 0.'
+    assert all(store.retrieve(key) is None for key in keys[1:])
+
+
+def test_budget_retains_source_when_selected_references_cannot_publish(monkeypatch):
+    import legroom.analysis.budget as module
+    from legroom.ccr.compression_store import CompressionStore
+    from legroom.runtime.config import CompressResult
+
+    store = CompressionStore(max_entries=1)
+    existing = store.store('Pinned original.', 'old')
+    lease = store.acquire((existing,))
+    assert lease is not None
+    messages = [{'role': 'assistant', 'content': 'source ' * 1000}]
+
+    def candidate(source, *, compression_store, **kwargs):
+        key = compression_store.store('New original.', 'short')
+        return CompressResult([{'role': 'assistant', 'content': f'hash={key}'}],
+                              1000, 10, 990, [], metadata={'ccr_hashes': [key]})
+
+    monkeypatch.setattr(module, 'compress', candidate)
+    try:
+        result = BudgetCompressor(target_budget=100, min_budget=1).compress(messages, compression_store=store)
+        assert result.messages == messages
+        assert result.tokens_saved == 0
+        assert 'ccr_hashes' not in result.metadata
+        assert any('could not be published' in warning for warning in result.warnings)
+        assert store.retrieve(existing) == 'Pinned original.'
+    finally:
+        lease.close()
+
+
+@pytest.mark.parametrize('shape', ['scalar', 'native_block', 'tool_block'])
+def test_budget_publication_preserves_existing_references_in_selected_output(monkeypatch, shape):
+    import legroom.analysis.budget as module
+    from legroom.ccr.compression_store import CompressionStore
+    from legroom.runtime.config import CompressResult
+
+    store = CompressionStore(max_entries=1)
+    existing = store.store('Existing evidence needed by the conversation.', 'old')
+    marker = f'Retrieve original: hash={existing}'
+    if shape == 'scalar':
+        message = {'role': 'assistant', 'content': marker}
+    elif shape == 'native_block':
+        message = {'role': 'assistant', 'content': [{'type': 'output_text', 'text': marker}]}
+    else:
+        message = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'read',
+                                              'content': [{'type': 'text', 'text': marker}]}]}
+    messages = [message, {'role': 'assistant', 'content': 'source ' * 1000}]
+
+    def candidate(source, *, compression_store, **kwargs):
+        key = compression_store.store('New candidate evidence.', 'short')
+        return CompressResult([message, {'role': 'assistant', 'content': f'hash={key}'}],
+                              1000, 10, 990, [], metadata={'ccr_hashes': [key]})
+
+    monkeypatch.setattr(module, 'compress', candidate)
+    result = BudgetCompressor(target_budget=100, min_budget=1).compress(messages, compression_store=store)
+    assert result.messages == messages
+    assert result.tokens_saved == 0
+    assert any('could not be published' in warning for warning in result.warnings)
+    assert store.retrieve(existing) == 'Existing evidence needed by the conversation.'
+
+
+@pytest.mark.parametrize('model', [
+    'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna',
+    'gpt-5', 'gpt-5-2025-08-07', 'gpt-4.1', 'gpt-4.1-2025-04-14',
+])
+def test_verified_long_context_models_do_not_escalate_for_protected_thirty_k_input(model):
+    messages = [{'role': 'system', 'content': 'Exact policy evidence.\n' * 8000}]
+    result = BudgetCompressor(min_budget=1).compress(messages, model=model)
+    assert result.tokens_before > 25_600
+    assert result.budget_met
+    assert result.messages == messages
+    assert result.metadata['iterations'] == 1
+    assert result.metadata['budget_attempts'][0]['aggressiveness'] == 0
+
+
+def test_explicit_budget_still_controls_known_long_context_model():
+    messages = [{'role': 'system', 'content': 'Exact policy evidence.\n' * 8000}]
+    result = BudgetCompressor(target_budget=20_000, min_budget=1).compress(messages, model='gpt-6-astra')
+    assert result.budget == 20_000
+    assert not result.budget_met
+    assert result.messages == messages
+    assert result.metadata['iterations'] == 1
+    assert result.metadata['budget_stop_reason'] == 'all_messages_policy_protected'
+    assert any('Token budget unmet' in warning for warning in result.warnings)
+
+
+def test_unverified_model_variant_does_not_inherit_a_larger_context_window():
+    messages = [{'role': 'system', 'content': 'Exact policy evidence.\n' * 8000}]
+    result = BudgetCompressor(min_budget=1).compress(messages, model='gpt-6-astra-custom-deployment')
+    assert result.budget == 25_600
+    assert not result.budget_met
+    assert result.messages == messages
+
+
+def test_budget_reports_policy_protection_exceeding_target():
+    from legroom.analysis.tokenizer import count_tokens_messages
+
+    policy = {'role': 'system', 'content': 'Mandatory policy evidence ' * 200}
+    messages = [policy, {'role': 'assistant', 'content': 'Routine background ' * 100},
+                {'role': 'user', 'content': 'Summarize.'}]
+    result = BudgetCompressor(target_budget=50, min_budget=1).compress(messages)
+    constraints = result.metadata['budget_constraints']
+    assert constraints['policy_protected_message_indices'] == [0, 2]
+    assert constraints['policy_protected_message_tokens'] == count_tokens_messages([policy, messages[2]])
+    assert constraints['policy_protected_messages_exceed_budget'] is True
+    assert constraints['remaining_budget_after_policy_protection'] == 0
+    assert result.budget_met is False
+    assert result.messages[0] == policy
+
+
+def test_budget_protection_diagnostic_respects_disabled_policy():
+    messages = [{'role': 'system', 'content': 'Policy ' * 100}, {'role': 'user', 'content': 'Summarize.'}]
+    result = BudgetCompressor(target_budget=50, min_budget=1).compress(
+        messages, config=CompressConfig(risk_policy_enabled=False, protect_recent=0),
+    )
+    assert result.metadata['budget_constraints'] == {
+        'policy_protected_message_indices': [],
+        'policy_protected_message_tokens': 0,
+        'policy_protected_messages_exceed_budget': False,
+        'remaining_budget_after_policy_protection': 50,
+    }
+
+
+def test_all_policy_protected_messages_run_only_one_validated_attempt(monkeypatch):
+    from legroom.analysis import budget as module
+
+    original_compress = module.compress
+    attempts = []
+
+    def tracked(*args, **kwargs):
+        attempts.append(kwargs['config'].text_keep_ratio)
+        return original_compress(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'compress', tracked)
+    messages = [{'role': 'system', 'content': 'Policy evidence ' * 200},
+                {'role': 'user', 'content': 'Current question ' * 100}]
+    result = BudgetCompressor(target_budget=20, min_budget=1, max_iterations=5).compress(messages)
+    assert len(attempts) == 1
+    assert result.messages == messages
+    assert result.metadata['iterations'] == 1
+    assert result.metadata['budget_stop_reason'] == 'all_messages_policy_protected'
+    assert result.budget_met is False
+    assert any('Token budget unmet' in warning for warning in result.warnings)
+
+
+def test_policy_floor_does_not_stop_retries_for_unprotected_messages():
+    messages = [{'role': 'system', 'content': 'Policy evidence ' * 200},
+                {'role': 'assistant', 'content': 'Background discussion continues.\n' * 100},
+                {'role': 'user', 'content': 'Summarize.'}]
+    result = BudgetCompressor(target_budget=20, min_budget=1, max_iterations=3).compress(
+        messages, config=CompressConfig(protect_recent=0, ccr_enabled=False),
+    )
+    assert result.metadata['budget_constraints']['policy_protected_messages_exceed_budget']
+    assert result.metadata['iterations'] == 3
+    assert result.metadata['budget_stop_reason'] == 'iteration_limit'
+    assert result.tokens_saved > 0

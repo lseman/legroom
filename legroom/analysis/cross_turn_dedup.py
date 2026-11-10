@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 
+from .tokenizer import count_tokens
+
 # Use MD5 instead of SHA256 for faster hashing (sufficient for dedup)
 # MD5 is ~2x faster than SHA256 and collision risk is negligible for this use case
 _hash_func = hashlib.md5
@@ -44,7 +46,9 @@ class DedupBlock:
 _MIN_DEDUP_BLOCK_BYTES = 200
 
 
-def dedup_blocks(blocks: list[DedupBlock]) -> list[DedupBlock]:
+def dedup_blocks(
+    blocks: list[DedupBlock], *, model: str = "gpt-4o", protected_indices: set[int] | None = None,
+) -> list[DedupBlock]:
     """Deduplicate content spans across blocks.
 
     Replaces a later block with a pointer only when its *entire* content is
@@ -57,25 +61,29 @@ def dedup_blocks(blocks: list[DedupBlock]) -> list[DedupBlock]:
     downstream — the model has no way to resolve it, so any content it
     replaces is gone for good. Whole-block matching only fires on content
     that is actually a full duplicate, so nothing distinct is ever lost.
+    Pointer overhead is measured with the selected model's tokenizer; blocks
+    remain literal unless replacement saves tokens.
     Priority-monotonic: appending a turn never mutates earlier turns.
     """
-    seen: dict[str, int] = {}  # hash -> first index
+    # Hashes narrow candidates; exact source strings prove equality. Keeping
+    # references to the original strings avoids copying retained evidence.
+    seen: dict[str, dict[str, int]] = {}  # hash -> exact content -> first index
     result = []
+    protected = protected_indices or set()
 
     for block in blocks:
         content = block.content
-        if (
-            isinstance(content, str)
-            and len(content.encode("utf-8")) >= _MIN_DEDUP_BLOCK_BYTES
-            and block.hash in seen
-        ):
-            first_index = seen[block.hash]
-            pointer = f"[identical to block {first_index} — {len(content)} chars omitted]"
-            result.append(DedupBlock(block.index, pointer))
-            continue
+        if isinstance(content, str) and block.index not in protected:
+            bucket = seen.get(block.hash, {})
+            first_index = bucket.get(content)
+            if len(content.encode("utf-8")) >= _MIN_DEDUP_BLOCK_BYTES and first_index is not None:
+                pointer = f"[identical to block {first_index} — {len(content)} chars omitted]"
+                if count_tokens(pointer, model) < count_tokens(content, model):
+                    result.append(DedupBlock(block.index, pointer))
+                    continue
 
         result.append(block)
         if isinstance(content, str) and content.strip():
-            seen.setdefault(block.hash, block.index)
+            seen.setdefault(block.hash, {}).setdefault(content, block.index)
 
     return result

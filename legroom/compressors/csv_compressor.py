@@ -138,7 +138,7 @@ class CSVCompressor:
                 end += 1
             run = {"repeat": end - index, "values": varying[index]}
             literal = varying[index:end]
-            if end - index > 1 and count_tokens(json.dumps(run, ensure_ascii=False), model) < count_tokens(json.dumps(literal, ensure_ascii=False), model):
+            if end - index > 1 and count_tokens(json.dumps(run, ensure_ascii=False, separators=(",", ":")), model) < count_tokens(json.dumps(literal, ensure_ascii=False, separators=(",", ":")), model):
                 encoded.append(run)
             else:
                 encoded.extend(literal)

@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..analysis.tokenizer import count_tokens, count_tokens_messages
-from ..integration.provider_adapters import AdaptedConversation, adapter_for_path
+from ..integration.provider_adapters import (
+    AdaptedConversation,
+    adapter_for_path,
+    is_responses_message,
+)
 from ..runtime.ir import Conversation
 
 ProxyMode = Literal["token", "cache"]
@@ -87,14 +91,8 @@ def estimate_request_tokens(body: dict[str, Any], view: CompressionView) -> int:
         messages = items
         opaque = []
     else:
-        messages = [item for item in items if item.get("type", "message") == "message"
-                    and item.get("role") in {"system", "developer", "user", "assistant"}
-                    and "content" in item]
-        opaque = [item for item in items if not (
-            item.get("type", "message") == "message"
-            and item.get("role") in {"system", "developer", "user", "assistant"}
-            and "content" in item
-        )]
+        messages = [item for item in items if is_responses_message(item)]
+        opaque = [item for item in items if not is_responses_message(item)]
     total = count_tokens_messages(messages, view.model, protocol="openai_chat" if view.protocol == "openai_chat" else "openai_responses")
     # Preserve the cost of provider fields not handled by message framing.
     residual = [{key: value for key, value in message.items()

@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
+from ..analysis.query_relevance import query_evidence_indices
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -87,9 +87,9 @@ class LogCompressor:
         if len(lines) < 10:
             return self._noop(content, model)
 
-        evidence_terms = distinguishing_query_terms(lines, query_terms or set())
+        relevant = query_evidence_indices(lines, query_terms or set())
         # Protect complete rows, including timestamp and field associations.
-        protected = {line for line in lines if query_relevance(line, evidence_terms) > 0}
+        protected = {lines[index] for index in relevant}
         # Pass 1: collapse consecutive runs of byte-identical lines.
         collapsed = list(self._collapse_exact_runs(lines, protected))
         # Pass 2: collapse recurring structured patterns (variable fields).

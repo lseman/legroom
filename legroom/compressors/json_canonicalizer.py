@@ -11,9 +11,7 @@ turn-over-turn:
 
 1. **Key ordering** — all object keys are sorted alphabetically
 2. **Whitespace** — compact formatting (no unnecessary spaces/newlines)
-3. **Numeric normalization** — removes trailing ``.0`` from floats that
-   are mathematically integers (``1.0`` → ``1``, ``1.5`` → ``1.5``)
-4. **String normalization** — normalizes common escaping patterns
+3. **Value preservation** — exact number spellings and decoded string values retained
 
 Usage::
 
@@ -31,10 +29,11 @@ recover the original formatting), which is why it is gated behind the
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from .balanced_end import find_balanced_end_bytes
+from .literal_regions import has_source_context, skip_literal_region
+from .tool_schema_canonicalizer import ToolSchemaCanonicalizer
 
 # Minimum JSON size before canonicalization is worth the CPU cost.
 # Small JSON fragments (< 30 chars) are unlikely to dominate token counts.
@@ -70,9 +69,7 @@ class JsonCanonicalizer:
     """
 
     def __init__(self) -> None:
-        # Pre-compiled pattern for JSON-like text that might contain
-        # trailing-dot-zero numbers needing normalization.
-        self._NUM_PATTERN = re.compile(r"\b(\d+\.\d+)\b")
+        self._literal_json = ToolSchemaCanonicalizer()
 
     def canonicalize(
         self,
@@ -138,16 +135,18 @@ class JsonCanonicalizer:
                 # expects to be unmodified for risk-policy restoration).
                 canonical_tool_calls = []
                 for call in tool_calls:
-                    if isinstance(call, dict):
-                        # Shallow copy is insufficient — function is a nested dict
-                        # that gets mutated in-place. Copy it explicitly.
-                        call_copy = {
-                            k: dict(v) if k == "function" and isinstance(v, dict) else v
-                            for k, v in call.items()
-                        }
-                        function = call_copy.get("function")
-                        if isinstance(function, dict):
-                            tool_call_canonicalized += self._canonicalize_function_args(function)
+                    if not isinstance(call, dict):
+                        canonical_tool_calls.append(call)
+                        continue
+                    # Shallow copy is insufficient — function is a nested dict
+                    # that gets mutated in-place. Copy it explicitly.
+                    call_copy = {
+                        k: dict(v) if k == "function" and isinstance(v, dict) else v
+                        for k, v in call.items()
+                    }
+                    function = call_copy.get("function")
+                    if isinstance(function, dict):
+                        tool_call_canonicalized += self._canonicalize_function_args(function)
                     canonical_tool_calls.append(call_copy)
                 if canonical_tool_calls != list(tool_calls):
                     result[i] = {**msg, "tool_calls": canonical_tool_calls}
@@ -176,6 +175,8 @@ class JsonCanonicalizer:
 
         Returns (canonicalized_text, count_of_canonicalized_spans).
         """
+        if has_source_context(text):
+            return text, 0
         spans = _find_json_spans(text)
         if not spans:
             return text, 0
@@ -187,27 +188,20 @@ class JsonCanonicalizer:
             if end - start > _MAX_CANONICALIZE_BYTES:
                 continue
 
-            try:
-                parsed = json.loads(bytes(result_b[start:end]))
-            except (json.JSONDecodeError, ValueError):
+            original_span = bytes(result_b[start:end]).decode("utf-8")
+            canonical_text = self._literal_json.canonicalize_json_string(original_span)
+            if canonical_text == original_span:
                 continue
 
-            canonical = self._canonicalize_value(parsed)
-            if canonical is parsed:
-                continue
-
-            canonical_text = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
             result_b[start:end] = canonical_text.encode("utf-8")
             count += 1
 
         return result_b.decode("utf-8"), count
 
     def _canonicalize_value(self, value: Any) -> Any:
-        """Canonicalize a parsed JSON value in place.
+        """Canonicalize a parsed JSON value without changing scalar values.
 
-        Returns the canonicalized value. For lists and dicts, returns
-        the same object (modified in place). For scalars, returns a new
-        value.
+        Return sorted copies of containers while preserving scalar values.
         """
         if isinstance(value, dict):
             # Rebuild with sorted keys
@@ -218,41 +212,14 @@ class JsonCanonicalizer:
         elif isinstance(value, list):
             # Preserve order, canonicalize elements
             return [self._canonicalize_value(item) for item in value]
-        elif isinstance(value, float):
-            # Remove trailing .0 from integers: 1.0 → 1
-            if value == int(value) and not (value == float("inf") or value == float("-inf") or value != value):
-                # Check if original representation had .0
-                # We need to return the integer to change the serialization
-                return int(value)
-            return value
         elif isinstance(value, str):
             # Normalize string escaping
             return self._normalize_string(value)
         return value
 
     def _normalize_string(self, text: str) -> str:
-        """Normalize common string patterns.
-
-        Currently handles:
-        - Leading/trailing whitespace within quoted strings
-        - Multiple consecutive spaces (collapse to single)
-        - Unicode normalization (NFC)
-        """
-        if not text:
-            return text
-
-        # Unicode NFC normalization
-        normalized = text  # unicodedata.normalize("NFC", text)
-
-        # Collapse multiple spaces (but preserve tabs and newlines)
-        normalized = re.sub(r" {2,}", " ", normalized)
-
-        # Normalize common escape sequences
-        # (json.dumps already handles this, but we do it here for
-        # strings that are embedded in larger text and may have
-        # inconsistent escaping)
-
-        return normalized
+        """Preserve literal string values; whitespace can be source evidence."""
+        return text
 
     def _canonicalize_function_args(
         self, function: dict[str, Any]
@@ -266,7 +233,7 @@ class JsonCanonicalizer:
 
         Example:
             Before: {"name": "read_file", "arguments": '{"z": 1.0, "a": 2.0}'}
-            After:  {"name": "read_file", "arguments": '{"a": 2, "z": 1}'}
+            After:  {"name": "read_file", "arguments": '{"a":2.0,"z":1.0}'}
 
         Args:
             function: The function dict from a tool call (modified in place).
@@ -278,15 +245,7 @@ class JsonCanonicalizer:
         if not isinstance(arguments, str) or not arguments.strip():
             return 0
 
-        try:
-            parsed = json.loads(arguments)
-        except (json.JSONDecodeError, ValueError):
-            return 0
-
-        canonical = self._canonicalize_value(parsed)
-        canonical_text = json.dumps(
-            canonical, ensure_ascii=False, separators=(",", ":")
-        )
+        canonical_text = self._literal_json.canonicalize_json_string(arguments)
 
         # Only update if the canonical form differs from the original
         if canonical_text != arguments:
@@ -337,6 +296,11 @@ def _find_json_spans(text: str) -> list[tuple[int, int]]:
 
     while i < n:
         c = barr[i]
+        if c in (34, 39, 96, 126):
+            literal_end = skip_literal_region(barr, i)
+            if literal_end is not None:
+                i = literal_end
+                continue
         if c == 123 or c == 91:  # '{' or '['
             # Skip code/templating positions
             if i > 0 and barr[i - 1] in _CODE_PRECEDING:

@@ -1,0 +1,44 @@
+{
+  "description": "Unicode record matrices must retain every source value while avoiding ASCII escape inflation.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Keep every archived record and its source-field associations exact."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "unicode_archive",
+          "type": "function",
+          "function": {
+            "name": "read_archive",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "unicode_archive",
+      "content": "[{\"record_id\":\"row_0\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 0。\",\"status\":\"承認済み\"},{\"record_id\":\"row_1\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 1。\",\"status\":\"承認済み\"},{\"record_id\":\"row_2\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 2。\",\"status\":\"承認済み\"},{\"record_id\":\"row_3\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 3。\",\"status\":\"承認済み\"},{\"record_id\":\"row_4\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 4。\",\"status\":\"承認済み\"},{\"record_id\":\"row_5\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 5。\",\"status\":\"承認済み\"},{\"record_id\":\"row_6\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 6。\",\"status\":\"承認済み\"},{\"record_id\":\"row_7\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 7。\",\"status\":\"承認済み\"},{\"record_id\":\"row_8\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 8。\",\"status\":\"承認済み\"},{\"record_id\":\"row_9\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 9。\",\"status\":\"承認済み\"},{\"record_id\":\"row_10\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 10。\",\"status\":\"承認済み\"},{\"record_id\":\"row_11\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 11。\",\"status\":\"承認済み\"},{\"record_id\":\"row_12\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 12。\",\"status\":\"承認済み\"},{\"record_id\":\"row_13\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 13。\",\"status\":\"承認済み\"},{\"record_id\":\"row_14\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 14。\",\"status\":\"承認済み\"},{\"record_id\":\"row_15\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 15。\",\"status\":\"承認済み\"},{\"record_id\":\"row_16\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 16。\",\"status\":\"承認済み\"},{\"record_id\":\"row_17\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 17。\",\"status\":\"承認済み\"},{\"record_id\":\"row_18\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 18。\",\"status\":\"承認済み\"},{\"record_id\":\"row_19\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 19。\",\"status\":\"承認済み\"},{\"record_id\":\"row_20\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 20。\",\"status\":\"承認済み\"},{\"record_id\":\"row_21\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 21。\",\"status\":\"承認済み\"},{\"record_id\":\"row_22\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 22。\",\"status\":\"承認済み\"},{\"record_id\":\"row_23\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 23。\",\"status\":\"承認済み\"},{\"record_id\":\"row_24\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 24。\",\"status\":\"承認済み\"},{\"record_id\":\"row_25\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 25。\",\"status\":\"承認済み\"},{\"record_id\":\"row_26\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 26。\",\"status\":\"承認済み\"},{\"record_id\":\"row_27\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 27。\",\"status\":\"承認済み\"},{\"record_id\":\"row_28\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 28。\",\"status\":\"承認済み\"},{\"record_id\":\"row_29\",\"category\":\"東京の観測記録\",\"description\":\"測定値を変更しない記録 29。\",\"status\":\"承認済み\"}]"
+    },
+    {
+      "role": "assistant",
+      "content": "The archived observations are available."
+    },
+    {
+      "role": "user",
+      "content": "Keep the archive for the review."
+    },
+    {
+      "role": "assistant",
+      "content": "Ready to inspect the archived observations."
+    },
+    {
+      "role": "user",
+      "content": "Which observation was recorded for row_19?"
+    }
+  ]
+}

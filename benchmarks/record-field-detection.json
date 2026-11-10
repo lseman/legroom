@@ -1,0 +1,91 @@
+{
+  "evidence": "local field-detection microbenchmark; input creation excluded; no model inference or whole-pipeline throughput claim",
+  "repeat": 3,
+  "source_sha256": "56f9d3cbc5253758eb156e4699f85dce7773c66fd5e8dcc6cd92c51aca4285b2",
+  "script_sha256": "262a49fcca7aba3b9a1bd0b969a281526741d611e76270ac931cf5f6e9f182b8",
+  "cases": [
+    {
+      "case": "nested_constants",
+      "records": 2000,
+      "varying_fields": [
+        "id"
+      ],
+      "seconds": {
+        "serialized": [
+          0.060639203002210706,
+          0.06060786501620896,
+          0.06057891598902643
+        ],
+        "typed": [
+          0.005312952998792753,
+          0.005326571990735829,
+          0.0053080829966347665
+        ]
+      },
+      "median_seconds": {
+        "serialized": 0.06060786501620896,
+        "typed": 0.005312952998792753
+      },
+      "temporary_peak_bytes": {
+        "serialized": 63734,
+        "typed": 1600
+      }
+    },
+    {
+      "case": "scalar_constants",
+      "records": 2000,
+      "varying_fields": [
+        "id"
+      ],
+      "seconds": {
+        "serialized": [
+          0.008792738022748381,
+          0.008789467014139518,
+          0.008800117997452617
+        ],
+        "typed": [
+          0.0006906790076754987,
+          0.0006821489951107651,
+          0.0006810699997004122
+        ]
+      },
+      "median_seconds": {
+        "serialized": 0.008792738022748381,
+        "typed": 0.0006821489951107651
+      },
+      "temporary_peak_bytes": {
+        "serialized": 6246,
+        "typed": 1072
+      }
+    },
+    {
+      "case": "varying_fields",
+      "records": 2000,
+      "varying_fields": [
+        "id",
+        "value",
+        "label"
+      ],
+      "seconds": {
+        "serialized": [
+          0.00012652401346713305,
+          0.00012497499119490385,
+          0.0001244939921889454
+        ],
+        "typed": [
+          0.00014775298768654466,
+          0.0001470340066589415,
+          0.00015353300841525197
+        ]
+      },
+      "median_seconds": {
+        "serialized": 0.00012497499119490385,
+        "typed": 0.00014775298768654466
+      },
+      "temporary_peak_bytes": {
+        "serialized": 971,
+        "typed": 1072
+      }
+    }
+  ]
+}

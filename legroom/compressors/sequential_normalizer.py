@@ -1,37 +1,9 @@
-"""Sequential number normalization for llama.cpp KV cache alignment.
+"""Explicitly lossy display normalization of number patterns.
 
-llama.cpp's KV cache matches tokenized prefixes byte-for-byte. Sequential
-numbers in tool outputs — line numbers in grep results, array indices,
-step numbers — change on every turn and bust the KV cache even though
-the semantic content is identical.
-
-    grep turn 1:  file.py:42: code()
-    grep turn 2:  file.py:43: code()
-    → Different tokens → cache miss
-    → After normalization: file.py:LN: code() → cache hit
-
-This module detects and normalizes sequential number patterns:
-
-1. **Line numbers** — ``file.py:42`` → ``file.py:LN`` (grep, search results)
-2. **Array indices** — ``[0]``, ``[1]`` → ``[IDX]`` (tool outputs)
-3. **Step numbers** — ``step 1``, ``step 2`` → ``step IDX`` (iteration logs)
-4. **Result numbers** — ``result 1``, ``result 2`` → ``result IDX`` (search)
-
-Only numbers that appear to be sequential within their local context are
-normalized. Static numbers (ports, sizes, IDs) are preserved.
-
-Usage::
-
-    from legroom.compressors.sequential_normalizer import (
-        SequentialNumberNormalizer,
-    )
-
-    normalizer = SequentialNumberNormalizer()
-    result = normalizer.normalize(text, backend="llama_cpp")
-
-The normalization is **lossy** at the byte level but **lossless** at the
-semantic level for the model's reasoning. Exact numbers can be retrieved
-via the CCR store when needed for code edits or patches.
+Line locations, indices, and step/result numbers can be essential evidence.
+The default preserves them. ``allow_lossy=True`` opts into pattern replacement
+for display use; this utility does not store originals or provide CCR recovery.
+It is not an automatic compression-pipeline stage.
 """
 
 from __future__ import annotations
@@ -93,15 +65,11 @@ class SeqNormalizeResult:
 
 
 class SequentialNumberNormalizer:
-    """Normalizes sequential numbers in text for KV cache alignment.
+    """Replace recognized number patterns only with explicit acceptance of loss.
 
-    Detects number patterns that vary across turns (line numbers, indices)
-    and replaces them with fixed placeholders (LN, IDX). Static numbers
-    (ports, IDs, sizes) are preserved.
-
-    The normalization is gated behind the llama_cpp backend flag because
-    it is lossy — the exact numbers are lost. For openai backend there is
-    no KV cache to align against, so normalization is skipped.
+    Pattern matching does not establish that a number is irrelevant or that
+    multiple occurrences form a sequence. Source values cannot be recovered
+    from the generic placeholders produced by the opt-in formatting path.
     """
 
     def normalize(
@@ -110,23 +78,16 @@ class SequentialNumberNormalizer:
         *,
         backend: str = "openai",
         protected_indices: set[int] | None = None,
+        allow_lossy: bool = False,
     ) -> SeqNormalizeResult:
-        """Normalize sequential numbers in text.
+        """Preserve source unless lossy display formatting is requested.
 
-        For ``backend="llama_cpp"``, sequential number patterns are replaced
-        with placeholders. For other backends, returns text unchanged.
-
-        Args:
-            text: The text to normalize.
-            backend: Target backend — only ``"llama_cpp"`` triggers
-                normalization.
-            protected_indices: Not used for text normalization (reserved for
-                message-level protection).
-
-        Returns:
-            SeqNormalizeResult with normalized text and stats.
+        ``protected_indices`` remains accepted for compatibility. No source
+        storage or message-level protection is performed by this utility.
         """
-        if backend != "llama_cpp":
+        if not isinstance(allow_lossy, bool):
+            raise ValueError("allow_lossy must be boolean")
+        if backend != "llama_cpp" or not allow_lossy:
             return SeqNormalizeResult(text=text)
 
         original = text

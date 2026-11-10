@@ -30,6 +30,9 @@ _STOPWORDS = {
 }
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+# Keep punctuation-bearing language names whole. Ordinary word tokenization
+# erases their only distinguishing characters and then filters the lone letter.
+_LEXICAL_RE = re.compile(r"(?<!\w)(?:c\+\+|[cf]#)(?![\w+#])|\w+", re.UNICODE)
 _HAN_KANA_RUN = re.compile(r"[\u3005\u3007\u303b\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\U00020000-\U0002fa1f]+")
 _QUOTED_SHORT_TERM = re.compile(
     r"""(["'`])([A-Za-z0-9_]{1,2})\1|\u201c([A-Za-z0-9_]{1,2})\u201d|\u2018([A-Za-z0-9_]{1,2})\u2019"""
@@ -44,7 +47,7 @@ def lexical_terms(text: str) -> list[str]:
     handles Unicode caseless matching, including multi-character folds.
     This is lexical matching, not translation or language-specific segmentation.
     """
-    return _WORD_RE.findall(unicodedata.normalize("NFC", text).casefold())
+    return _LEXICAL_RE.findall(unicodedata.normalize("NFC", text).casefold())
 
 
 def _normalized_query_terms(terms: set[str]) -> set[str]:
@@ -80,7 +83,9 @@ def _matching_terms(words: list[str], terms: set[str]) -> tuple[set[str], int]:
 def extract_query_terms(query: str) -> set[str]:
     """Extract lexical query signals, preserving short explicit identifiers.
 
-    Non-stopwords of at least two characters survive. Uppercase two-letter
+    Non-stopwords of at least two characters, single Unicode letters, and decimal
+    identifiers survive. Single letters retain code/math variable queries.
+    Uppercase two-letter
     ASCII words are acronym/code cues even when their lowercase forms are stop
     words. Quoted one/two-character ASCII identifiers also survive filtering.
     Matching remains caseless; source evidence is never rewritten.
@@ -88,7 +93,18 @@ def extract_query_terms(query: str) -> set[str]:
     if not query:
         return set()
     original = unicodedata.normalize("NFC", query)
-    terms = {word for word in lexical_terms(original) if len(word) >= 2 and word not in _STOPWORDS}
+    words = lexical_terms(original)
+    terms = {word for word in words
+             if (len(word) >= 2 or word.isdecimal() or word.isalpha())
+             and word not in _STOPWORDS}
+    # Unspaced Han/kana questions can attach prose directly to an exact
+    # decimal or Latin identifier. Expose those script-boundary fragments,
+    # mirroring source matching without inventing native-language segmentation.
+    for word in words:
+        if _HAN_KANA_RUN.search(word):
+            terms.update(part for part in _HAN_KANA_RUN.split(word)
+                         if part and (len(part) >= 2 or part.isdecimal() or part.isalpha())
+                         and part not in _STOPWORDS)
     terms.update(
         word.casefold() for word in _WORD_RE.findall(original)
         if len(word) == 2 and word.isascii() and word.isalpha() and word.isupper()
@@ -97,6 +113,46 @@ def extract_query_terms(query: str) -> set[str]:
         term = match.group(2) or match.group(3) or match.group(4)
         terms.add(term.casefold())
     return terms
+
+
+def has_query_evidence(content: str, query_terms: set[str]) -> bool:
+    """Match relevance using bounded whole-token batches and early exit."""
+    return _has_normalized_query_evidence(content, _normalized_query_terms(query_terms))
+
+
+def _has_normalized_query_evidence(content: str, terms: set[str]) -> bool:
+    if not content or not terms:
+        return False
+    normalized = unicodedata.normalize("NFC", content).casefold()
+    if not any(term in normalized for term in terms):
+        return False
+    native = not normalized.isascii()
+    native_terms = {term for term in terms if len(term) >= 2 and _HAN_KANA_RUN.fullmatch(term)} if native else set()
+
+    def native_match(word: str) -> bool:
+        return (not word.isascii() and bool(_HAN_KANA_RUN.search(word)) and (
+            any(part in terms for part in _HAN_KANA_RUN.split(word) if part)
+            or any(term in word for term in native_terms)
+        ))
+
+    start = 0
+    batch_size = 65536
+    while start < len(normalized):
+        end = min(start + batch_size, len(normalized))
+        if end < len(normalized):
+            # Whitespace cannot bisect a lexical token, including code names.
+            boundary = re.search(r"\s", normalized[end:end + batch_size])
+            if boundary is None:
+                # Minified/whitespace-free input may contain enormous tokens.
+                # Stream the remainder rather than split one or allocate all.
+                return any(match.group() in terms or native_match(match.group())
+                           for match in _LEXICAL_RE.finditer(normalized, start))
+            end += boundary.end()
+        words = _LEXICAL_RE.findall(normalized[start:end])
+        if not terms.isdisjoint(words) or (native and any(native_match(word) for word in words)):
+            return True
+        start = end
+    return False
 
 
 def query_relevance(content: str, query_terms: set[str]) -> float:
@@ -126,11 +182,18 @@ def query_relevance(content: str, query_terms: set[str]) -> float:
     return min(0.75 * coverage + 0.25 * density, 1.0)
 
 
+def _is_identifier_term(term: str) -> bool:
+    """Query tokens containing decimal digits identify literal evidence."""
+    return any(character.isdecimal() for character in term)
+
+
 def distinguishing_query_terms(contents: Sequence[str], query_terms: set[str]) -> set[str]:
     """Prefer query terms that identify particular records within a document.
 
     Shared field names should not pin every record when the question names a
-    specific entity. Broad queries retain all matching records conservatively.
+    specific entity. Identifiers containing decimal digits remain signals
+    even when repeated in most records. Broad queries retain all matching records
+    conservatively.
     """
     if not query_terms:
         return set()
@@ -139,8 +202,35 @@ def distinguishing_query_terms(contents: Sequence[str], query_terms: set[str]) -
     for content in contents:
         matched, _ = _matching_terms(lexical_terms(content), query_terms)
         frequencies.update(matched)
-    distinctive = {term for term, count in frequencies.items() if count <= len(contents) / 2}
+    distinctive = {term for term, count in frequencies.items()
+                   if count <= len(contents) / 2 or _is_identifier_term(term)}
     return distinctive or query_terms
+
+
+def query_evidence_indices(
+    contents: Sequence[str], query_terms: set[str], *, distinguish: bool = True,
+) -> set[int]:
+    """Locate distinguishing query evidence with one lexical pass per record.
+
+    Equivalent to positive relevance against ``distinguishing_query_terms``.
+    Store only matching indices, not tokenized copies of the whole document.
+    Downstream passes use ``distinguish=False`` to avoid narrowing protection
+    based on frequencies changed by an earlier selection pass.
+    """
+    terms = _normalized_query_terms(query_terms)
+    if not terms:
+        return set()
+    if not distinguish:
+        return {index for index, content in enumerate(contents) if _has_normalized_query_evidence(content, terms)}
+    postings: dict[str, list[int]] = {}
+    for index, content in enumerate(contents):
+        matched, _ = _matching_terms(lexical_terms(content), terms)
+        for term in matched:
+            postings.setdefault(term, []).append(index)
+    distinctive = [indices for term, indices in postings.items()
+                   if len(indices) <= len(contents) / 2 or _is_identifier_term(term)]
+    selected = (distinctive if distinguish else []) or list(postings.values())
+    return {index for indices in selected for index in indices}
 
 
 def latest_query_terms(messages: list[dict[str, Any]]) -> set[str]:
@@ -159,9 +249,14 @@ def latest_query_terms(messages: list[dict[str, Any]]) -> set[str]:
                 return extract_query_terms(content)
             if isinstance(content, list):
                 text_parts = [
-                    block.get("text", "")
+                    block["text"]
                     for block in content
-                    if isinstance(block, dict) and block.get("type") == "text"
+                    if isinstance(block, dict) and isinstance(block.get("type"), str)
+                    and block["type"] in {"text", "input_text"}
+                    and isinstance(block.get("text"), str)
                 ]
                 return extract_query_terms(" ".join(text_parts))
+            # The current request has no usable textual query. Never reuse an
+            # older user's intent for an opaque or unsupported latest message.
+            return set()
     return set()

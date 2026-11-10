@@ -3,26 +3,35 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import re
 import statistics
 import time
 import tracemalloc
+import unicodedata
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
+from math import copysign
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..runtime.compress import compress
 from ..runtime.config import CompressConfig
+from ..runtime.risk_policy import RiskPolicy
 from .provenance import callable_metadata, evaluation_provenance
+from .query_relevance import has_query_evidence
+from .replay_summary import PairedReplaySummary, summarize_model_replays
 from .tokenizer import count_tokens_messages
 
 Messages = list[dict[str, Any]]
 Strategy = Callable[[Messages, str], Messages]
 EvidenceKind = Literal["unknown", "heuristic", "model_graded", "task_verified"]
+_EVIDENCE_RANK = {"unknown": -1, "heuristic": 0, "model_graded": 1, "task_verified": 2}
 
 
 @dataclass(frozen=True)
@@ -40,8 +49,16 @@ class QualityEvidence:
     details: dict[str, Any]
 
     def __post_init__(self) -> None:
-        if self.score is not None and not 0 <= self.score <= 1:
-            raise ValueError("quality evidence score must be between 0 and 1")
+        if self.kind not in {"unknown", "heuristic", "model_graded", "task_verified"}:
+            raise ValueError("unsupported quality evidence kind")
+        if self.score is not None and (
+            isinstance(self.score, bool) or not isinstance(self.score, (int, float)) or not 0 <= self.score <= 1
+        ):
+            raise ValueError("quality evidence score must be numeric and between 0 and 1")
+        if self.passed is not None and not isinstance(self.passed, bool):
+            raise ValueError("quality evidence passed must be boolean or None")
+        if not isinstance(self.details, dict):
+            raise ValueError("quality evidence details must be an object")
         if self.kind == "unknown" and (self.score is not None or self.passed is not None):
             raise ValueError("unknown quality evidence cannot claim a score or outcome")
 
@@ -54,8 +71,14 @@ class TaskEvaluation:
     evidence_kind: EvidenceKind = "task_verified"
 
     def __post_init__(self) -> None:
-        if not 0 <= self.score <= 1:
-            raise ValueError("task evaluation score must be between 0 and 1")
+        if isinstance(self.score, bool) or not isinstance(self.score, (int, float)) or not 0 <= self.score <= 1:
+            raise ValueError("task evaluation score must be numeric and between 0 and 1")
+        if not isinstance(self.passed, bool):
+            raise ValueError("task evaluation passed must be boolean")
+        if not isinstance(self.details, dict):
+            raise ValueError("task evaluation details must be an object")
+        if self.evidence_kind not in {"unknown", "heuristic", "model_graded", "task_verified"}:
+            raise ValueError("unsupported task evaluation evidence kind")
         if self.evidence_kind == "unknown":
             raise ValueError("a scored task evaluation cannot have unknown evidence")
 
@@ -72,15 +95,68 @@ class TaskEvaluator(Protocol):
     def evaluate(self, fixture: Fixture, output: Messages) -> TaskEvaluation: ...
 
 
+def _keyword_text(value: Any) -> str:
+    """Preserve lexical boundaries instead of matching JSON escape spellings."""
+    parts: list[str] = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        else:
+            parts.append(json.dumps(item, ensure_ascii=False))
+    return "\n".join(parts)
+
+
 class ExpectedTermsEvaluator:
     def evaluate(self, fixture: Fixture, output: Messages) -> TaskEvaluation:
-        text = _serialized(output).lower()
-        matched = [term for term in fixture.expected_terms if term.lower() in text]
+        context = list(output)
+        query_excluded = False
+        current = next((message for message in reversed(fixture.messages) if message.get("role") == "user"), None)
+        if current is not None:
+            for index in range(len(context) - 1, -1, -1):
+                if not _same_json_values(current, context[index]):
+                    continue
+                message = dict(context[index])
+                content = message.get("content")
+                if isinstance(content, str):
+                    message["content"] = ""
+                    query_excluded = True
+                elif isinstance(content, list):
+                    message["content"] = [block for block in content if not (
+                        isinstance(block, dict) and block.get("type") in ("text", "input_text")
+                    )]
+                    query_excluded = len(message["content"]) != len(content)
+                context[index] = message
+                break
+        text = unicodedata.normalize("NFC", _keyword_text(context)).casefold()
+        matched = []
+        for term in fixture.expected_terms:
+            normalized = unicodedata.normalize("NFC", term).casefold()
+            if not normalized:
+                continue
+            word_like = re.fullmatch(r"\w+", normalized) is not None
+            prefix = r"(?<!\w)" if word_like else ""
+            suffix = r"(?!\w)" if word_like else ""
+            literal_match = re.search(prefix + re.escape(normalized) + suffix, text) is not None
+            if not literal_match and word_like and normalized.isascii() and not text.isascii():
+                # Han/kana prose can touch a complete Latin/decimal identifier.
+                # Match its exact script-boundary fragment, never an ASCII
+                # substring or an identifier mentioned only in the query.
+                literal_match = has_query_evidence(text, {normalized})
+            if literal_match:
+                matched.append(term)
         score = len(matched) / len(fixture.expected_terms) if fixture.expected_terms else 1.0
         return TaskEvaluation(
             score,
             score == 1.0,
-            {"matched_terms": matched, "expected_terms": list(fixture.expected_terms)},
+            {"matched_terms": matched, "expected_terms": list(fixture.expected_terms),
+             "current_query_text_excluded": query_excluded},
             "heuristic",
         )
 
@@ -104,6 +180,8 @@ class DeclaredCheck:
 def _same_json_values(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
         return False
+    if isinstance(left, float) and left == 0 and right == 0:
+        return copysign(1.0, left) == copysign(1.0, right)
     if isinstance(left, Decimal) and left.is_zero() and right.is_zero():
         return left.is_signed() == right.is_signed()
     if isinstance(left, dict):
@@ -166,7 +244,7 @@ class DeclaredChecksEvaluator:
                         )
             else:
                 matched = found and (
-                    actual == check.expected if check.match == "exact"
+                    _same_json_values(actual, check.expected) if check.match == "exact"
                     else isinstance(actual, str) and check.expected in actual
                 )
             results.append(
@@ -194,14 +272,14 @@ class CompositeTaskEvaluator:
         self._evaluators = tuple(evaluators)
 
     def evaluate(self, fixture: Fixture, output: Messages) -> TaskEvaluation:
-        results = [evaluator.evaluate(fixture, output) for evaluator in self._evaluators]
-        kind: EvidenceKind = (
-            "task_verified"
-            if any(result.evidence_kind == "task_verified" for result in results)
-            else "model_graded"
-            if any(result.evidence_kind == "model_graded" for result in results)
-            else "heuristic"
-        )
+        results = [
+            evaluator.evaluate(
+                replace(fixture, messages=deepcopy(fixture.messages)), deepcopy(output),
+            )
+            for evaluator in self._evaluators
+        ]
+        kind = min((result.evidence_kind for result in results), key=_EVIDENCE_RANK.__getitem__)
+
         return TaskEvaluation(
             min(result.score for result in results),
             all(result.passed for result in results),
@@ -232,6 +310,20 @@ class Fixture:
 
 
 @dataclass(frozen=True)
+class EvaluationTrial:
+    iteration: int
+    tokens_after: int
+    latency_ms: float
+    peak_memory_bytes: int
+    invariant_score: float
+    task_success_score: float
+    task_passed: bool
+    quality_evidence: EvidenceKind
+    output_sha256: str
+    task_details: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class EvaluationPoint:
     fixture: str
     strategy: str
@@ -248,6 +340,8 @@ class EvaluationPoint:
     task_details: dict[str, Any]
     token_budget: int | None = None
     budget_met: bool | None = None
+    trials: tuple[EvaluationTrial, ...] = ()
+    output_variants: int = 1
 
 
 @dataclass(frozen=True)
@@ -260,6 +354,9 @@ class StrategySummary:
     peak_memory_bytes: int
     pareto_optimal: bool
     budget_met_fraction: float | None = None
+    task_pass_fraction: float = 1.0
+    constraints_satisfied: bool = False
+    qualified_pareto_optimal: bool = False
 
 
 @dataclass(frozen=True)
@@ -275,6 +372,13 @@ class EvaluationReport:
         grouped: dict[str, list[EvaluationPoint]] = {}
         for point in self.points:
             grouped.setdefault(point.strategy, []).append(point)
+        declared_fixtures = self.metadata.get("fixture_names")
+        expected_fixtures: set[str] = set()
+        coverage_known = False
+        if (isinstance(declared_fixtures, list) and declared_fixtures
+                and all(isinstance(name, str) and name for name in declared_fixtures)):
+            expected_fixtures = set(declared_fixtures)
+            coverage_known = len(expected_fixtures) == len(declared_fixtures)
         raw = [
             StrategySummary(
                 strategy=name,
@@ -284,17 +388,25 @@ class EvaluationReport:
                 latency_ms_p50=statistics.median(p.latency_ms_p50 for p in points),
                 peak_memory_bytes=max(p.peak_memory_bytes for p in points),
                 pareto_optimal=False,
+                task_pass_fraction=statistics.fmean(p.task_passed for p in points),
+                constraints_satisfied=(
+                    coverage_known and {p.fixture for p in points} == expected_fixtures
+                    and len(points) == len(expected_fixtures)
+                    and all(p.task_passed and p.invariant_score == 1.0
+                            and (p.token_budget is None or p.budget_met is True) for p in points)
+                ),
                 budget_met_fraction=(statistics.fmean(p.budget_met is True for p in points)
                                      if all(p.budget_met is not None for p in points) else None),
             )
             for name, points in grouped.items()
         ]
-        summaries: list[StrategySummary] = []
-        for candidate in raw:
-            dominated = any(
+        def dominates(other: StrategySummary, candidate: StrategySummary) -> bool:
+            return (
                 other.strategy != candidate.strategy
                 and other.mean_compression_ratio >= candidate.mean_compression_ratio
                 and other.mean_quality_score >= candidate.mean_quality_score
+                and other.mean_invariant_score >= candidate.mean_invariant_score
+                and other.task_pass_fraction >= candidate.task_pass_fraction
                 and (candidate.budget_met_fraction is None or (
                     other.budget_met_fraction is not None
                     and other.budget_met_fraction >= candidate.budget_met_fraction
@@ -302,26 +414,45 @@ class EvaluationReport:
                 and (
                     other.mean_compression_ratio > candidate.mean_compression_ratio
                     or other.mean_quality_score > candidate.mean_quality_score
+                    or other.mean_invariant_score > candidate.mean_invariant_score
+                    or other.task_pass_fraction > candidate.task_pass_fraction
                     or (candidate.budget_met_fraction is not None
                         and other.budget_met_fraction is not None
                         and other.budget_met_fraction > candidate.budget_met_fraction)
                 )
-                for other in raw
             )
-            summaries.append(
-                StrategySummary(**{**asdict(candidate), "pareto_optimal": not dominated})
+
+        summaries: list[StrategySummary] = []
+        for candidate in raw:
+            dominated = any(dominates(other, candidate) for other in raw)
+            qualified_dominated = any(
+                other.constraints_satisfied and dominates(other, candidate) for other in raw
             )
+            summaries.append(StrategySummary(
+                **{**asdict(candidate), "pareto_optimal": not dominated,
+                   "qualified_pareto_optimal": candidate.constraints_satisfied and not qualified_dominated},
+            ))
         return tuple(summaries)
 
+    @property
+    def paired_model_replay(self) -> tuple[PairedReplaySummary, ...]:
+        return summarize_model_replays(self.points)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema_version": self.schema_version,
             "suite": self.suite,
             "model": self.model,
             "metadata": self.metadata,
             "points": [asdict(point) for point in self.points],
             "quality_token_frontier": [asdict(summary) for summary in self.strategies],
+            "qualified_quality_token_frontier": [asdict(summary) for summary in self.strategies
+                                                 if summary.qualified_pareto_optimal],
         }
+        replays = self.paired_model_replay
+        if replays:
+            result["paired_model_replay"] = [asdict(summary) for summary in replays]
+        return result
 
 
 def _identity(messages: Messages, model: str) -> Messages:
@@ -447,23 +578,107 @@ def _serialized(messages: Messages) -> str:
 def _invariant_score(original: Messages, output: Messages) -> float:
     """Score structural fields and the current turn, which must remain exact."""
     checks: list[bool] = []
-    # Match all structural fields on the SAME message, consuming each output
-    # once. Independent key searches falsely accept swapped tool-call IDs and
-    # duplicate messages that replace missing ones.
-    remaining = list(output)
-    for message in original:
-        fields = {key: value for key, value in message.items() if key != "content"}
-        match = next((
-            index for index, candidate in enumerate(remaining)
-            if all(key in candidate and candidate[key] == value for key, value in fields.items())
-        ), None)
+    protected = set(RiskPolicy().assess_mappings(original).protected_indices)
+    exact_positions: dict[bytes, list[int]] | None = None
+
+    def fingerprint(message: dict[str, Any]) -> bytes | None:
+        try:
+            return hashlib.sha256(_serialized([message]).encode()).digest()
+        except (TypeError, ValueError, RecursionError):
+            return None
+
+    def later_exact(message: dict[str, Any], start: int) -> int | None:
+        nonlocal exact_positions
+        key = fingerprint(message)
+        if key is None:
+            return next((index for index in range(start, len(output))
+                         if _same_json_values(message, output[index])), None)
+        if exact_positions is None:
+            exact_positions = {}
+            for index, candidate in enumerate(output):
+                candidate_key = fingerprint(candidate)
+                if candidate_key is not None:
+                    exact_positions.setdefault(candidate_key, []).append(index)
+        positions = exact_positions.get(key, [])
+        for offset in range(bisect_left(positions, start), len(positions)):
+            index = positions[offset]
+            # Verify actual values: fingerprints never establish equivalence.
+            if _same_json_values(message, output[index]):
+                return index
+        return None
+
+    field_positions: dict[tuple[str, bytes], list[int]] | None = None
+
+    def structural_fields(message: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in message.items() if key != "content"
+                and not (message.get("type") == "function_call_output" and key == "output" and isinstance(value, str))}
+
+    def index_fields() -> dict[tuple[str, bytes], list[int]]:
+        indexed: dict[tuple[str, bytes], list[int]] = {}
+        wanted = {key for message in original for key in structural_fields(message)}
+        for index, candidate in enumerate(output):
+            for key, value in candidate.items():
+                if key not in wanted:
+                    continue
+                signature = fingerprint({key: value})
+                if signature is not None:
+                    indexed.setdefault((key, signature), []).append(index)
+        return indexed
+
+    def indexed_match(fields: dict[str, Any], start: int) -> int | None:
+        assert field_positions is not None
+        best: list[int] | None = None
+        for key, value in fields.items():
+            signature = fingerprint({key: value})
+            if signature is None:
+                continue
+            positions = field_positions.get((key, signature), [])
+            if not positions:
+                return None
+            if best is None or len(positions) < len(best):
+                best = positions
+            if len(best) == 1:
+                break
+        if best is None:
+            candidates = range(start, len(output))
+            return next((index for index in candidates
+                         if all(key in output[index] and _same_json_values(output[index][key], value)
+                                for key, value in fields.items())), None)
+        for offset in range(bisect_left(best, start), len(best)):
+            index = best[offset]
+            if all(key in output[index] and _same_json_values(output[index][key], value)
+                   for key, value in fields.items()):
+                return index
+        return None
+
+    # Consume structural matches in conversation order. Inserted messages may
+    # appear between matches, but reordered calls/results are not equivalent.
+    cursor = 0
+    for original_index, message in enumerate(original):
+        fields = structural_fields(message)
+        if field_positions is None:
+            match = next((
+                index for index in range(cursor, len(output))
+                if all(key in output[index] and _same_json_values(output[index][key], value) for key, value in fields.items())
+            ), None)
+            if match is None:
+                field_positions = index_fields()
+        else:
+            match = indexed_match(fields, cursor)
+        if original_index in protected and match is not None and not _same_json_values(message, output[match]):
+            exact = later_exact(message, cursor)
+            if exact is not None:
+                match = exact
         checks.append(match is not None)
         if match is not None:
-            remaining.pop(match)
-        if message.get("role") in {"system", "developer"}:
-            checks.append(message in output)
+            candidate = output[match]
+            cursor = match + 1
+            if message.get("type") == "function_call_output" and isinstance(message.get("output"), str):
+                checks.append(isinstance(candidate.get("output"), str))
+        if original_index in protected:
+            checks.append(match is not None and _same_json_values(message, output[match]))
     if original:
-        checks.append(original[-1] in output)
+        checks.append(bool(output) and _same_json_values(original[-1], output[-1]))
     return sum(checks) / len(checks) if checks else 1.0
 
 
@@ -476,12 +691,19 @@ class EvaluationSuite:
         evaluator: TaskEvaluator | None = None,
         strategies: Mapping[str, Strategy] | None = None,
     ) -> None:
+        fixture_names: set[str] = set()
+        for fixture in fixtures:
+            if not isinstance(fixture.name, str) or not fixture.name.strip():
+                raise ValueError("fixture names must be nonempty strings")
+            if fixture.name in fixture_names:
+                raise ValueError(f"duplicate fixture name: {fixture.name!r}")
+            fixture_names.add(fixture.name)
         self.name = name
         self.fixtures = fixtures
-        self.evaluator = evaluator or CompositeTaskEvaluator(
+        self.evaluator = evaluator if evaluator is not None else CompositeTaskEvaluator(
             (ExpectedTermsEvaluator(), DeclaredChecksEvaluator())
         )
-        self.strategies = dict(strategies or STRATEGIES)
+        self.strategies = dict(STRATEGIES if strategies is None else strategies)
 
     @classmethod
     def load(
@@ -500,7 +722,7 @@ class EvaluationSuite:
                 raise TypeError("fixture task metadata must be an object")
             fixtures.append(
                 Fixture(
-                    path.stem,
+                    definition.get("name", path.stem),
                     document["description"],
                     document["messages"],
                     tuple(definition.get("expected_terms", ())),
@@ -521,15 +743,22 @@ class EvaluationSuite:
         repeat: int = 3,
         strategy_names: Sequence[str] | None = None,
     ) -> EvaluationReport:
-        if repeat < 1:
-            raise ValueError("repeat must be positive")
-        selected = tuple(strategy_names or self.strategies)
+        if not isinstance(repeat, int) or isinstance(repeat, bool) or repeat < 1:
+            raise ValueError("repeat must be a positive integer")
+        if isinstance(strategy_names, (str, bytes)):
+            raise ValueError("strategy selection must be a sequence of names")
+        selected = tuple(self.strategies) if strategy_names is None else tuple(strategy_names)
+        if any(not isinstance(name, str) or not name for name in selected):
+            raise ValueError("strategy names must be non-empty strings")
+        if len(set(selected)) != len(selected):
+            raise ValueError("strategy names must be unique")
         unknown = sorted(set(selected) - set(self.strategies))
         if unknown:
             raise ValueError(f"unknown evaluation strategies: {', '.join(unknown)}")
         if not selected:
             raise ValueError("at least one evaluation strategy is required")
         metadata = evaluation_provenance(self.fixtures, repeat=repeat)
+        metadata['fixture_names'] = [fixture.name for fixture in self.fixtures]
         metadata['strategy_definitions'] = {
             name: callable_metadata(self.strategies[name]) for name in selected
         }
@@ -538,6 +767,11 @@ class EvaluationSuite:
             'implementation': f'{evaluator_type.__module__}.{evaluator_type.__qualname__}',
             'configuration_recorded': False,
         }
+        metadata['trial_aggregation'] = {
+            'tokens_after': 'maximum', 'invariant_score': 'minimum',
+            'task_success_score': 'mean', 'task_passed': 'all',
+            'quality_evidence': 'weakest_trial',
+        }
         points: list[EvaluationPoint] = []
         for fixture in self.fixtures:
             before = count_tokens_messages(fixture.messages, model)
@@ -545,8 +779,9 @@ class EvaluationSuite:
                 strategy = self.strategies[strategy_name]
                 latencies: list[float] = []
                 peaks: list[int] = []
-                output = fixture.messages
-                for _ in range(repeat):
+                trials: list[EvaluationTrial] = []
+                tasks: list[TaskEvaluation] = []
+                for iteration in range(1, repeat + 1):
                     # Strategy isolation is outside the timing/memory window:
                     # mutating baselines must not alter later trials or truth.
                     source = deepcopy(fixture.messages)
@@ -559,8 +794,22 @@ class EvaluationSuite:
                         peaks.append(peak)
                     finally:
                         tracemalloc.stop()
-                after = count_tokens_messages(output, model)
-                task = self.evaluator.evaluate(fixture, output)
+                    # Grade every output, outside the measured compression
+                    # window. Copies prevent grader mutations from changing
+                    # output fingerprints or original message truth.
+                    after = count_tokens_messages(output, model)
+                    invariants = _invariant_score(fixture.messages, output)
+                    output_hash = hashlib.sha256(_serialized(output).encode()).hexdigest()
+                    grading_fixture = replace(fixture, messages=deepcopy(fixture.messages))
+                    task = self.evaluator.evaluate(grading_fixture, deepcopy(output))
+                    tasks.append(task)
+                    trials.append(EvaluationTrial(
+                        iteration, after, latencies[-1], peaks[-1], invariants,
+                        task.score, task.passed, task.evidence_kind, output_hash,
+                        deepcopy(task.details),
+                    ))
+                after = max(trial.tokens_after for trial in trials)
+                evidence = min((task.evidence_kind for task in tasks), key=_EVIDENCE_RANK.__getitem__)
                 ordered = sorted(latencies)
                 p95_index = min(len(ordered) - 1, int(0.95 * len(ordered)))
                 points.append(
@@ -573,11 +822,13 @@ class EvaluationSuite:
                         statistics.median(latencies),
                         ordered[p95_index],
                         max(peaks),
-                        _invariant_score(fixture.messages, output),
-                        task.score,
-                        task.passed,
-                        task.evidence_kind,
-                        task.details,
+                        min(trial.invariant_score for trial in trials),
+                        statistics.fmean(task.score for task in tasks),
+                        all(task.passed for task in tasks),
+                        evidence,
+                        deepcopy(tasks[-1].details),
+                        trials=tuple(trials),
+                        output_variants=len({trial.output_sha256 for trial in trials}),
                     )
                 )
         return EvaluationReport(2, self.name, model, tuple(points), metadata)
@@ -587,13 +838,14 @@ def format_markdown(report: EvaluationReport) -> str:
     lines = [
         f"# {report.suite} ({report.model})",
         "",
-        "| Fixture | Strategy | Saved | Quality | Evidence | Invariants | p50 ms | Peak KiB |",
-        "|---|---|---:|---:|---|---:|---:|---:|",
+        "| Fixture | Strategy | Saved | Quality | Passed | Trials | Variants | Evidence | Invariants | p50 ms | Peak KiB |",
+        "|---|---|---:|---:|:---:|---:|---:|---|---:|---:|---:|",
     ]
     for point in report.points:
         lines.append(
             f"| {point.fixture} | {point.strategy} | {point.compression_ratio:.1%} | "
-            f"{point.task_success_score:.0%} | {point.quality_evidence} | "
+            f"{point.task_success_score:.0%} | {'yes' if point.task_passed else 'no'} | "
+            f"{len(point.trials) or 'unknown'} | {point.output_variants} | {point.quality_evidence} | "
             f"{point.invariant_score:.0%} | "
             f"{point.latency_ms_p50:.2f} | {point.peak_memory_bytes / 1024:.1f} |"
         )
@@ -602,16 +854,21 @@ def format_markdown(report: EvaluationReport) -> str:
             "",
             "## Quality-token tradeoff",
             "",
-            "| Strategy | Mean saved | Mean quality | Mean invariants | Pareto |",
-            "|---|---:|---:|---:|:---:|",
+            "| Strategy | Mean saved | Mean quality | Tasks passed | Mean invariants | Tradeoff Pareto | Constraints verified | Qualified Pareto |",
+            "|---|---:|---:|---:|---:|:---:|:---:|:---:|",
         ]
     )
     for summary in report.strategies:
         lines.append(
             f"| {summary.strategy} | {summary.mean_compression_ratio:.1%} | "
-            f"{summary.mean_quality_score:.0%} | {summary.mean_invariant_score:.0%} | "
-            f"{'yes' if summary.pareto_optimal else 'no'} |"
+            f"{summary.mean_quality_score:.0%} | {summary.task_pass_fraction:.0%} | "
+            f"{summary.mean_invariant_score:.0%} | "
+            f"{'yes' if summary.pareto_optimal else 'no'} | "
+            f"{'yes' if summary.constraints_satisfied else 'no'} | "
+            f"{'yes' if summary.qualified_pareto_optimal else 'no'} |"
         )
+    lines.extend(["", "The qualified frontier requires complete fixture coverage, passed declared checks, "
+                  "exact invariants, and every requested budget met; this does not establish downstream answer quality."])
     if any(point.token_budget is not None for point in report.points):
         lines.extend([
             "", "## Token-budget adherence", "",
@@ -625,4 +882,50 @@ def format_markdown(report: EvaluationReport) -> str:
                     f"{point.tokens_after} | {'yes' if point.budget_met else 'no'} | "
                     f"{max(0, point.tokens_after - point.token_budget)} |"
                 )
+    floors = report.metadata.get("policy_protection_by_fixture")
+    if isinstance(floors, dict) and floors:
+        lines.extend([
+            "", "## Policy-protected token cost", "",
+            "| Fixture | Target | Protected estimate | Exceeds target |",
+            "|---|---:|---:|:---:|",
+        ])
+        for fixture, floor in floors.items():
+            lines.append(
+                f"| {fixture} | {floor['token_budget']} | {floor['policy_protected_message_tokens']} | "
+                f"{'yes' if floor['policy_protected_messages_exceed_budget'] else 'no'} |"
+            )
+        lines.extend(["", "Other retention rules and framing can prevent fitting even when the policy estimate is below target."])
+    replays = report.paired_model_replay
+    if replays:
+        lines.extend([
+            "", "## Paired model-answer replay", "",
+            "| Config | Model | Endpoint | Token limit | Timeout | Prompt | Evidence control |",
+            "|---:|---|---|---|---:|---|:---:|",
+        ])
+        configurations: dict[str, tuple[int, dict[str, Any]]] = {}
+        for replay in replays:
+            key = json.dumps(replay.configuration, sort_keys=True)
+            configurations.setdefault(key, (len(configurations) + 1, replay.configuration))
+        for index, config in configurations.values():
+            lines.append(
+                f"| {index} | {config.get('model')} | {config.get('api_base')} | "
+                f"{config.get('token_limit_field')}={config.get('max_completion_tokens')} | "
+                f"{config.get('timeout_seconds')}s | {config.get('prompt_version')} | "
+                f"{'yes' if config.get('require_evidence_control') else 'no'} |"
+            )
+        lines.extend([
+            "", "| Strategy | Fixture | Config | Pairs | Eligible baselines | Candidate correct | Errors B/C | Control rejected/errors | Not run | Pass given eligible baseline |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for replay in replays:
+            index = configurations[json.dumps(replay.configuration, sort_keys=True)][0]
+            fraction = replay.candidate_pass_fraction_given_eligible_baseline
+            conditional = f"{fraction:.0%}" if fraction is not None else "n/a"
+            lines.append(
+                f"| {replay.strategy} | {replay.fixture} | {index} | {replay.pairs} | "
+                f"{replay.baseline_eligible}/{replay.pairs} | {replay.candidate_correct}/{replay.baseline_eligible} | "
+                f"{replay.baseline_errors}/{replay.candidate_errors} | {replay.control_rejected}/{replay.control_errors} | "
+                f"{replay.not_run} | {conditional} |"
+            )
+        lines.extend(["", "Candidate errors remain in the eligible-baseline denominator; no eligible baseline gives n/a."])
     return "\n".join(lines)

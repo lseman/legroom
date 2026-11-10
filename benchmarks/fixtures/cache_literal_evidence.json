@@ -1,0 +1,37 @@
+{
+  "description": "Literal source values must survive backend cache formatting: whitespace, Unicode, signed zero, identifiers, and coordinates.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Use the archive evidence as given."
+    },
+    {
+      "role": "assistant",
+      "content": "Routine checkpoint 0 completed with ordinary background discussion.\nRoutine checkpoint 1 completed with ordinary background discussion.\nRoutine checkpoint 2 completed with ordinary background discussion.\nRoutine checkpoint 3 completed with ordinary background discussion.\nRoutine checkpoint 4 completed with ordinary background discussion.\nRoutine checkpoint 5 completed with ordinary background discussion.\nRoutine checkpoint 6 completed with ordinary background discussion.\nRoutine checkpoint 7 completed with ordinary background discussion.\nRoutine checkpoint 8 completed with ordinary background discussion.\nRoutine checkpoint 9 completed with ordinary background discussion.\nRoutine checkpoint 10 completed with ordinary background discussion.\nRoutine checkpoint 11 completed with ordinary background discussion.\nRoutine checkpoint 12 completed with ordinary background discussion.\nRoutine checkpoint 13 completed with ordinary background discussion.\nRoutine checkpoint 14 completed with ordinary background discussion.\nRoutine checkpoint 15 completed with ordinary background discussion.\nRoutine checkpoint 16 completed with ordinary background discussion.\nRoutine checkpoint 17 completed with ordinary background discussion.\nRoutine checkpoint 18 completed with ordinary background discussion.\nRoutine checkpoint 19 completed with ordinary background discussion.\nRoutine checkpoint 20 completed with ordinary background discussion.\nRoutine checkpoint 21 completed with ordinary background discussion.\nRoutine checkpoint 22 completed with ordinary background discussion.\nRoutine checkpoint 23 completed with ordinary background discussion.\nRoutine checkpoint 24 completed with ordinary background discussion.\nRoutine checkpoint 25 completed with ordinary background discussion.\nRoutine checkpoint 26 completed with ordinary background discussion.\nRoutine checkpoint 27 completed with ordinary background discussion.\nRoutine checkpoint 28 completed with ordinary background discussion.\nRoutine checkpoint 29 completed with ordinary background discussion.\nRoutine checkpoint 30 completed with ordinary background discussion.\nRoutine checkpoint 31 completed with ordinary background discussion.\nRoutine checkpoint 32 completed with ordinary background discussion.\nRoutine checkpoint 33 completed with ordinary background discussion.\nRoutine checkpoint 34 completed with ordinary background discussion.\nRoutine checkpoint 35 completed with ordinary background discussion.\nRoutine checkpoint 36 completed with ordinary background discussion.\nRoutine checkpoint 37 completed with ordinary background discussion.\nRoutine checkpoint 38 completed with ordinary background discussion.\nRoutine checkpoint 39 completed with ordinary background discussion.\nRoutine checkpoint 40 completed with ordinary background discussion.\nRoutine checkpoint 41 completed with ordinary background discussion.\nRoutine checkpoint 42 completed with ordinary background discussion.\nRoutine checkpoint 43 completed with ordinary background discussion.\nRoutine checkpoint 44 completed with ordinary background discussion.\nRoutine checkpoint 45 completed with ordinary background discussion.\nRoutine checkpoint 46 completed with ordinary background discussion.\nRoutine checkpoint 47 completed with ordinary background discussion.\nRoutine checkpoint 48 completed with ordinary background discussion.\nRoutine checkpoint 49 completed with ordinary background discussion."
+    },
+    {
+      "role": "assistant",
+      "content": "{\"label\":\"Café\",\"path\":\"/srv/two  spaces/file.txt\",\"separator\":\"A B\",\"zero\":-0.0}"
+    },
+    {
+      "role": "assistant",
+      "content": "Location src/main.py:42 uses items[7] during step 3."
+    },
+    {
+      "role": "assistant",
+      "content": "Request 550e8400-e29b-41d4-a716-446655440000 at 2026-08-21T09:00:19Z has checksum 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef."
+    },
+    {
+      "role": "assistant",
+      "content": "PAYLOAD = '  {\"zebra_field\":1,\"apple_field\":2,\"other_field\":3}  '\n"
+    },
+    {
+      "role": "assistant",
+      "content": "Archive completed."
+    },
+    {
+      "role": "user",
+      "content": "Report the archived literal evidence."
+    }
+  ]
+}

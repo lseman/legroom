@@ -349,3 +349,16 @@ def test_compress_mixed_string_and_list_content():
     ]
     result = compress(messages, model="gpt-4o")
     assert result.tokens_saved >= 0
+
+
+def test_recursive_json_does_not_dispatch_source_literals():
+    from legroom.compressors.recursive_json import route_embedded_json
+
+    for source in (
+        'PAYLOAD = \' {"zebra_field":1,"apple_field":2,"other_field":3} \'',
+        'Literal ` {"zebra_field":1,"apple_field":2,"other_field":3} ` remains exact.',
+        '~~~json\n{"zebra_field":1,"apple_field":2,"other_field":3}\n~~~',
+    ):
+        calls = []
+        assert route_embedded_json(source, lambda span, calls=calls: calls.append(span) or 'changed') is None
+        assert calls == []

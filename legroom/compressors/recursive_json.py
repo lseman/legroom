@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 
 from .balanced_end import find_balanced_end_bytes
+from .literal_regions import has_source_context, skip_literal_region
 
 
 def route_embedded_json(
@@ -19,6 +20,9 @@ def route_embedded_json(
     no compression was needed.
     """
     if not text or not isinstance(text, str):
+        return None
+
+    if has_source_context(text):
         return None
 
     # Skip if already compressed (has markers)
@@ -93,6 +97,11 @@ def _find_json_spans(barr: bytearray) -> list[tuple[int, int]]:
 
     while i < n:
         c = barr[i]
+        if c in (34, 39, 96, 126):
+            literal_end = skip_literal_region(barr, i)
+            if literal_end is not None:
+                i = literal_end
+                continue
         if c == 123 or c == 91:  # '{' or '['
             if i > 0 and barr[i - 1] in _CODE_PRECEDING:
                 i += 1

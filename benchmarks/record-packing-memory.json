@@ -1,0 +1,54 @@
+{
+  "evidence": "local warm-token-cache packing allocation; input creation excluded; no throughput or model inference claim",
+  "repeat": 3,
+  "source_sha256": "fbe157022d3992fd38c50515c4293cd571b88bfdbd72bdd1cfdad4d496785930",
+  "script_sha256": "df5b1115e0494c1b04e65a948d6a3a5cfeafd981116f2cdac6a107a04411e6df",
+  "cases": [
+    {
+      "case": "constant_values",
+      "records": 1000,
+      "source_characters": 4823891,
+      "output_sha256": "3712355ce0a7eabf36129fd027f2f12caace573ef97277761f2067bf24424b86",
+      "output_tokens": 2479,
+      "temporary_peak_bytes": {
+        "preceding": [
+          19681897,
+          19681629,
+          19681629
+        ],
+        "deferred": [
+          14857697,
+          14857697,
+          14857697
+        ]
+      },
+      "median_peak_bytes": {
+        "preceding": 19681629,
+        "deferred": 14857697
+      }
+    },
+    {
+      "case": "varying_values",
+      "records": 1000,
+      "source_characters": 4826781,
+      "output_sha256": "de159a9c5509f4cab501efb5fc3dea2c385eac9d6b73161123fc710494ea4b63",
+      "output_tokens": 457027,
+      "temporary_peak_bytes": {
+        "preceding": [
+          24494424,
+          24494156,
+          24494156
+        ],
+        "deferred": [
+          19667334,
+          19667334,
+          19667334
+        ]
+      },
+      "median_peak_bytes": {
+        "preceding": 24494156,
+        "deferred": 19667334
+      }
+    }
+  ]
+}

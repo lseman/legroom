@@ -1,0 +1,78 @@
+{
+  "description": "Native text blocks with a cross-block query constraint, exact annotations, media, and native tool items.",
+  "messages": [
+    {
+      "type": "message",
+      "role": "system",
+      "content": "Keep source associations and quoted evidence exact."
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Review the archived rollout notes."
+        },
+        {
+          "type": "input_image",
+          "image_url": "https://example.invalid/archive.png",
+          "detail": "high"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Zephyr rollout is scheduled."
+        },
+        {
+          "type": "output_text",
+          "text": "It is not to be sent anywhere other than WEST_ARCHIVE, and it is not to proceed at all unless there is KEY_73 approval.\nCheckpoint_0 verifies certification_0 hardware_0 deployment_0 audit_0.\nCheckpoint_1 verifies certification_1 hardware_1 deployment_1 audit_1.\nCheckpoint_2 verifies certification_2 hardware_2 deployment_2 audit_2.\nCheckpoint_3 verifies certification_3 hardware_3 deployment_3 audit_3.\nCheckpoint_4 verifies certification_4 hardware_4 deployment_4 audit_4.\nCheckpoint_5 verifies certification_5 hardware_5 deployment_5 audit_5.\nCheckpoint_6 verifies certification_6 hardware_6 deployment_6 audit_6.\nCheckpoint_7 verifies certification_7 hardware_7 deployment_7 audit_7.\nCheckpoint_8 verifies certification_8 hardware_8 deployment_8 audit_8.\nCheckpoint_9 verifies certification_9 hardware_9 deployment_9 audit_9.\nCheckpoint_10 verifies certification_10 hardware_10 deployment_10 audit_10.\nCheckpoint_11 verifies certification_11 hardware_11 deployment_11 audit_11.\nCheckpoint_12 verifies certification_12 hardware_12 deployment_12 audit_12.\nCheckpoint_13 verifies certification_13 hardware_13 deployment_13 audit_13.\nCheckpoint_14 verifies certification_14 hardware_14 deployment_14 audit_14.\nCheckpoint_15 verifies certification_15 hardware_15 deployment_15 audit_15.\nCheckpoint_16 verifies certification_16 hardware_16 deployment_16 audit_16.\nCheckpoint_17 verifies certification_17 hardware_17 deployment_17 audit_17.\nCheckpoint_18 verifies certification_18 hardware_18 deployment_18 audit_18.\nCheckpoint_19 verifies certification_19 hardware_19 deployment_19 audit_19.\nCheckpoint_20 verifies certification_20 hardware_20 deployment_20 audit_20.\nCheckpoint_21 verifies certification_21 hardware_21 deployment_21 audit_21.\nCheckpoint_22 verifies certification_22 hardware_22 deployment_22 audit_22.\nCheckpoint_23 verifies certification_23 hardware_23 deployment_23 audit_23.\nCheckpoint_24 verifies certification_24 hardware_24 deployment_24 audit_24.\nCheckpoint_25 verifies certification_25 hardware_25 deployment_25 audit_25.\nCheckpoint_26 verifies certification_26 hardware_26 deployment_26 audit_26.\nCheckpoint_27 verifies certification_27 hardware_27 deployment_27 audit_27.\nCheckpoint_28 verifies certification_28 hardware_28 deployment_28 audit_28.\nCheckpoint_29 verifies certification_29 hardware_29 deployment_29 audit_29.\nCheckpoint_30 verifies certification_30 hardware_30 deployment_30 audit_30.\nCheckpoint_31 verifies certification_31 hardware_31 deployment_31 audit_31.\nCheckpoint_32 verifies certification_32 hardware_32 deployment_32 audit_32.\nCheckpoint_33 verifies certification_33 hardware_33 deployment_33 audit_33.\nCheckpoint_34 verifies certification_34 hardware_34 deployment_34 audit_34.\nCheckpoint_35 verifies certification_35 hardware_35 deployment_35 audit_35.\nCheckpoint_36 verifies certification_36 hardware_36 deployment_36 audit_36.\nCheckpoint_37 verifies certification_37 hardware_37 deployment_37 audit_37.\nCheckpoint_38 verifies certification_38 hardware_38 deployment_38 audit_38.\nCheckpoint_39 verifies certification_39 hardware_39 deployment_39 audit_39.\nCheckpoint_40 verifies certification_40 hardware_40 deployment_40 audit_40.\nCheckpoint_41 verifies certification_41 hardware_41 deployment_41 audit_41.\nCheckpoint_42 verifies certification_42 hardware_42 deployment_42 audit_42.\nCheckpoint_43 verifies certification_43 hardware_43 deployment_43 audit_43.\nCheckpoint_44 verifies certification_44 hardware_44 deployment_44 audit_44.\nCheckpoint_45 verifies certification_45 hardware_45 deployment_45 audit_45.\nCheckpoint_46 verifies certification_46 hardware_46 deployment_46 audit_46.\nCheckpoint_47 verifies certification_47 hardware_47 deployment_47 audit_47.\nCheckpoint_48 verifies certification_48 hardware_48 deployment_48 audit_48.\nCheckpoint_49 verifies certification_49 hardware_49 deployment_49 audit_49.\nCheckpoint_50 verifies certification_50 hardware_50 deployment_50 audit_50.\nCheckpoint_51 verifies certification_51 hardware_51 deployment_51 audit_51.\nCheckpoint_52 verifies certification_52 hardware_52 deployment_52 audit_52.\nCheckpoint_53 verifies certification_53 hardware_53 deployment_53 audit_53.\nCheckpoint_54 verifies certification_54 hardware_54 deployment_54 audit_54.\nCheckpoint_55 verifies certification_55 hardware_55 deployment_55 audit_55.\nCheckpoint_56 verifies certification_56 hardware_56 deployment_56 audit_56.\nCheckpoint_57 verifies certification_57 hardware_57 deployment_57 audit_57.\nCheckpoint_58 verifies certification_58 hardware_58 deployment_58 audit_58.\nCheckpoint_59 verifies certification_59 hardware_59 deployment_59 audit_59.\nCheckpoint_60 verifies certification_60 hardware_60 deployment_60 audit_60.\nCheckpoint_61 verifies certification_61 hardware_61 deployment_61 audit_61.\nCheckpoint_62 verifies certification_62 hardware_62 deployment_62 audit_62.\nCheckpoint_63 verifies certification_63 hardware_63 deployment_63 audit_63.\nCheckpoint_64 verifies certification_64 hardware_64 deployment_64 audit_64.\nCheckpoint_65 verifies certification_65 hardware_65 deployment_65 audit_65.\nCheckpoint_66 verifies certification_66 hardware_66 deployment_66 audit_66.\nCheckpoint_67 verifies certification_67 hardware_67 deployment_67 audit_67.\nCheckpoint_68 verifies certification_68 hardware_68 deployment_68 audit_68.\nCheckpoint_69 verifies certification_69 hardware_69 deployment_69 audit_69.\nCheckpoint_70 verifies certification_70 hardware_70 deployment_70 audit_70.\nCheckpoint_71 verifies certification_71 hardware_71 deployment_71 audit_71.\nCheckpoint_72 verifies certification_72 hardware_72 deployment_72 audit_72.\nCheckpoint_73 verifies certification_73 hardware_73 deployment_73 audit_73.\nCheckpoint_74 verifies certification_74 hardware_74 deployment_74 audit_74.\nCheckpoint_75 verifies certification_75 hardware_75 deployment_75 audit_75.\nCheckpoint_76 verifies certification_76 hardware_76 deployment_76 audit_76.\nCheckpoint_77 verifies certification_77 hardware_77 deployment_77 audit_77.\nCheckpoint_78 verifies certification_78 hardware_78 deployment_78 audit_78.\nCheckpoint_79 verifies certification_79 hardware_79 deployment_79 audit_79."
+        },
+        {
+          "type": "output_text",
+          "text": "Signed evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\nSigned evidence: north  zone\twest.\n",
+          "annotations": [
+            {
+              "type": "url_citation",
+              "start_index": 0,
+              "end_index": 15,
+              "url": "https://example.invalid/audit",
+              "title": "Audit evidence"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "call_id": "lookup_1",
+      "name": "lookup",
+      "arguments": "{\"archive\":\"zephyr\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "lookup_1",
+      "output": "{\"approval\":\"KEY_73\",\"destination\":\"WEST_ARCHIVE\"}"
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": "Review complete; awaiting the current question."
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Zephyr"
+        }
+      ]
+    }
+  ]
+}

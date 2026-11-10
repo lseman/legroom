@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from ..analysis.tokenizer import count_tokens_messages
@@ -32,12 +33,15 @@ def compress(
     Returns:
         CompressResult with compressed messages and stats.
     """
-    cfg = config or CompressConfig()
+    cfg = replace(config) if config is not None else CompressConfig()
 
-    # Apply kwargs as overrides
+    # Per-call overrides must not mutate a reusable caller configuration or
+    # silently ignore misspelled options.
+    unknown = sorted(set(kwargs) - set(CompressConfig.__dataclass_fields__))
+    if unknown:
+        raise ValueError(f"unknown compression options: {', '.join(unknown)}")
     for key, value in kwargs.items():
-        if hasattr(cfg, key):
-            setattr(cfg, key, value)
+        setattr(cfg, key, value)
 
     # ``optimize=False`` is the public passthrough contract: no phase may
     # rewrite caller-owned messages or inject steering/tool instructions.

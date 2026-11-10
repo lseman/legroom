@@ -23,10 +23,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+from .query_relevance import has_query_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,7 @@ class FileOperation:
     content_size: int = 0
     read_offset: int | None = None
     read_limit: int | None = None
+    completed_at: int | None = None
 
 
 @dataclass
@@ -91,6 +95,8 @@ class ReadLifecycleConfig:
     compress_superseded: bool = True
     min_size_bytes: int = 50  # Skip replacing tiny outputs
     protect_recent: int = 0  # Never compress a Read in the last N messages
+    query_terms: frozenset[str] = frozenset()  # Keep matching completed evidence exact
+    replace_reads: bool = True  # Classify without rewriting when False
 
 
 @dataclass
@@ -138,7 +144,7 @@ def classify_reads(
     # Phase 2: Build file operation index
     file_ops = _build_file_operation_index(messages, tool_metadata)
 
-    # Phase 3: Classify each Read. Reads inside the protected tail are never
+    # Phase 3: Classify each Read. Results inside the protected tail are never
     # eligible for compression, regardless of stale/superseded status — the
     # model may need their exact content (e.g. as `old_string` for an edit)
     # on the very next turn.
@@ -155,6 +161,42 @@ def classify_reads(
     return _apply_lifecycle(messages, classifications, config, compression_store)
 
 
+def _parse_file_arguments(raw: Any) -> Any:
+    """Ambiguous JSON cannot establish a file operation's path or range."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate tool argument key")
+            result[key] = value
+        return result
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"nonstandard JSON constant: {value}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _file_parameters(arguments: Any) -> tuple[str | None, int | None, int | None]:
+    """Ignore unsupported paths/ranges rather than inventing full-file coverage."""
+    if not isinstance(arguments, dict):
+        return None, None, None
+    file_path, alias_path = arguments.get("file_path"), arguments.get("path")
+    if isinstance(file_path, str) and file_path and isinstance(alias_path, str) and alias_path and file_path != alias_path:
+        return None, None, None
+    path = file_path or alias_path
+    path = path if isinstance(path, str) and path else None
+    offset, limit = arguments.get("offset"), arguments.get("limit")
+    if offset is not None and (not isinstance(offset, int) or isinstance(offset, bool) or offset < 0):
+        return None, None, None
+    if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+        return None, None, None
+    return path, offset, limit
+
+
 def _build_tool_metadata(
     messages: list[dict[str, Any]],
 ) -> dict[str, tuple[str, str | None, int | None, int | None]]:
@@ -165,29 +207,32 @@ def _build_tool_metadata(
     metadata: dict[str, tuple[str, str | None, int | None, int | None]] = {}
 
     for msg in messages:
+        if msg.get("type") == "function_call":
+            call_id, name = msg.get("call_id"), msg.get("name")
+            if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
+                arguments = _parse_file_arguments(msg.get("arguments", "{}"))
+                metadata[call_id] = (name, *_file_parameters(arguments))
+            continue
         if msg.get("role") != "assistant":
             continue
 
         # OpenAI format: tool_calls array
-        for tc in msg.get("tool_calls") or []:
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            tool_calls = []
+        for tc in tool_calls:
             if not isinstance(tc, dict):
                 continue
             tc_id = tc.get("id", "")
-            func = tc.get("function", {})
+            func = tc.get("function")
+            if not isinstance(func, dict):
+                continue
             name = func.get("name", "")
-            if not tc_id or not name:
+            if not isinstance(tc_id, str) or not tc_id or not isinstance(name, str) or not name:
                 continue
 
-            file_path = None
-            offset = None
-            limit = None
-            try:
-                args = json.loads(func.get("arguments", "{}"))
-                file_path = args.get("file_path") or args.get("path")
-                offset = args.get("offset")
-                limit = args.get("limit")
-            except (json.JSONDecodeError, TypeError):
-                pass
+            args = _parse_file_arguments(func.get("arguments", "{}"))
+            file_path, offset, limit = _file_parameters(args)
 
             metadata[tc_id] = (name, file_path, offset, limit)
 
@@ -200,21 +245,57 @@ def _build_tool_metadata(
                 continue
             tc_id = block.get("id", "")
             name = block.get("name", "")
-            if not tc_id or not name:
+            if not isinstance(tc_id, str) or not tc_id or not isinstance(name, str) or not name:
                 continue
-
-            inp = block.get("input", {})
-            file_path = None
-            offset = None
-            limit = None
-            if isinstance(inp, dict):
-                file_path = inp.get("file_path") or inp.get("path")
-                offset = inp.get("offset")
-                limit = inp.get("limit")
+            file_path, offset, limit = _file_parameters(block.get("input"))
 
             metadata[tc_id] = (name, file_path, offset, limit)
 
     return metadata
+
+
+def _failed_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """Honor explicit tool-result failures without interpreting result prose."""
+    failed: set[str] = set()
+    for message in messages:
+        if message.get("is_error") is True:
+            key = (message.get("call_id") if message.get("type") == "function_call_output"
+                   else message.get("tool_call_id") if message.get("role") == "tool" else None)
+            if isinstance(key, str) and key:
+                failed.add(key)
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+                    key = block.get("tool_use_id")
+                    if isinstance(key, str) and key:
+                        failed.add(key)
+    return failed
+
+
+def _completed_tool_call_positions(messages: list[dict[str, Any]]) -> dict[str, int]:
+    """Locate unambiguous results; repeated result IDs do not prove coverage."""
+    positions: dict[str, int] = {}
+    duplicates: set[str] = set()
+
+    def remember(key: Any, index: int) -> None:
+        if isinstance(key, str) and key:
+            if key in positions:
+                duplicates.add(key)
+            positions.setdefault(key, index)
+
+    for index, message in enumerate(messages):
+        key = (message.get("call_id") if message.get("type") == "function_call_output"
+               else message.get("tool_call_id") if message.get("role") == "tool" else None)
+        remember(key, index)
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    remember(block.get("tool_use_id"), index)
+    for key in duplicates:
+        positions.pop(key, None)
+    return positions
 
 
 def _build_file_operation_index(
@@ -223,9 +304,12 @@ def _build_file_operation_index(
 ) -> dict[str, list[FileOperation]]:
     """Build file_path → [FileOperation] index in a single pass."""
     file_ops: dict[str, list[FileOperation]] = defaultdict(list)
+    failed = _failed_tool_call_ids(messages)
+    completed = _completed_tool_call_positions(messages)
+    call_positions = _tool_call_message_indices(messages, unique_only=True)
 
     for tc_id, (name, file_path, offset, limit) in tool_metadata.items():
-        if not file_path:
+        if not file_path or tc_id in failed or tc_id not in completed:
             continue
 
         if name in _READ_TOOL_NAMES:
@@ -236,8 +320,8 @@ def _build_file_operation_index(
             continue
 
         # Find the message index containing this tool_call
-        msg_idx = _find_tool_call_msg_index(messages, tc_id)
-        if msg_idx is None:
+        msg_idx = call_positions.get(tc_id)
+        if msg_idx is None or completed[tc_id] <= msg_idx:
             continue
 
         file_ops[file_path].append(
@@ -249,38 +333,50 @@ def _build_file_operation_index(
                 operation=operation,
                 read_offset=offset if operation == "read" else None,
                 read_limit=limit if operation == "read" else None,
+                completed_at=completed[tc_id],
             )
         )
 
     return dict(file_ops)
 
 
-def _find_tool_call_msg_index(
-    messages: list[dict[str, Any]],
-    tool_call_id: str,
-) -> int | None:
-    """Find the message index containing a specific tool_call_id."""
-    for i, msg in enumerate(messages):
-        if msg.get("role") != "assistant":
+def _tool_call_message_indices(
+    messages: list[dict[str, Any]], *, unique_only: bool = False,
+) -> dict[str, int]:
+    """Index calls across formats; optionally exclude ambiguous reused IDs."""
+    positions: dict[str, int] = {}
+    duplicates: set[str] = set()
+
+    def remember(identifier: Any, index: int) -> None:
+        if isinstance(identifier, str) and identifier:
+            if identifier in positions:
+                duplicates.add(identifier)
+            positions.setdefault(identifier, index)
+
+    for index, message in enumerate(messages):
+        if message.get("type") == "function_call":
+            remember(message.get("call_id"), index)
+        if message.get("role") != "assistant":
             continue
-
-        # OpenAI format
-        for tc in msg.get("tool_calls") or []:
-            if isinstance(tc, dict) and tc.get("id") == tool_call_id:
-                return i
-
-        # Anthropic format
-        content = msg.get("content", [])
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if isinstance(call, dict):
+                    remember(call.get("id"), index)
+        content = message.get("content")
         if isinstance(content, list):
             for block in content:
-                if (
-                    isinstance(block, dict)
-                    and block.get("type") == "tool_use"
-                    and block.get("id") == tool_call_id
-                ):
-                    return i
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    remember(block.get("id"), index)
+    if unique_only:
+        for identifier in duplicates:
+            positions.pop(identifier, None)
+    return positions
 
-    return None
+
+def _find_tool_call_msg_index(messages: list[dict[str, Any]], tool_call_id: str) -> int | None:
+    """Find a call's first message index for standalone callers."""
+    return _tool_call_message_indices(messages).get(tool_call_id)
 
 
 def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
@@ -297,13 +393,50 @@ def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
     if earlier.read_offset is None and earlier.read_limit is None:
         return False
 
-    # Both are partial reads — check range containment
+    # A partial read without a limit has unknown coverage. Provider/tool
+    # defaults are not evidence that it returned an arbitrary 2,000 lines.
+    if later.read_limit is None or earlier.read_limit is None:
+        return False
     later_start = later.read_offset or 0
-    later_end = later_start + (later.read_limit or 2000)
+    later_end = later_start + later.read_limit
     earlier_start = earlier.read_offset or 0
-    earlier_end = earlier_start + (earlier.read_limit or 2000)
+    earlier_end = earlier_start + earlier.read_limit
 
     return later_start <= earlier_start and later_end >= earlier_end
+
+
+class _ReadCoverageIndex:
+    """Prefix maximum of interval ends, keyed by compressed interval starts."""
+
+    def __init__(self, reads: list[FileOperation]) -> None:
+        self.starts = sorted({op.read_offset or 0 for op in reads if op.read_limit is not None})
+        self.ends = [-1] * (len(self.starts) + 1)
+        self.has_full = False
+
+    def covers(self, read: FileOperation) -> bool:
+        if self.has_full:
+            return True
+        if read.read_limit is None:
+            return False
+        start = read.read_offset or 0
+        position = bisect_right(self.starts, start)
+        end = -1
+        while position:
+            end = max(end, self.ends[position])
+            position -= position & -position
+        return end >= start + read.read_limit
+
+    def add(self, read: FileOperation) -> None:
+        if read.read_offset is None and read.read_limit is None:
+            self.has_full = True
+        if read.read_limit is None:
+            return
+        start = read.read_offset or 0
+        end = start + read.read_limit
+        position = bisect_left(self.starts, start) + 1
+        while position < len(self.ends):
+            self.ends[position] = max(self.ends[position], end)
+            position += position & -position
 
 
 def _classify_reads(
@@ -311,59 +444,77 @@ def _classify_reads(
     config: ReadLifecycleConfig,
     protected_from: int | None = None,
 ) -> list[ReadClassification]:
-    """Classify each Read as fresh, stale, or superseded.
-
-    protected_from: reads at or after this message index are always FRESH,
-    win over stale/superseded status.
-    """
+    """Classify reads in O(n log n), preserving input order and recent reads."""
     classifications: list[ReadClassification] = []
-
     for file_path, ops in file_ops.items():
         reads = [op for op in ops if op.operation == "read"]
-        edits = [op for op in ops if op.operation == "edit"]
+        latest_edit = max((op.msg_index for op in ops if op.operation == "edit"), default=-1)
+        completion_indices = [op.completed_at if op.completed_at is not None else op.msg_index for op in reads]
+        states = [ReadState.FRESH] * len(reads)
+        protected = set()
+        for index in range(len(reads)):
+            if protected_from is not None and completion_indices[index] >= protected_from:
+                protected.add(index)
+            elif config.compress_stale and latest_edit > completion_indices[index]:
+                states[index] = ReadState.STALE
 
-        if not reads:
-            continue
+        if config.compress_superseded:
+            coverage = _ReadCoverageIndex(reads)
+            later_reads = sorted(reads, key=lambda read: read.msg_index, reverse=True)
+            next_read = 0
+            # A call must start after the earlier result was observed. Overlapping
+            # operations have no proven ordering, even if their calls are ordered.
+            for index in sorted(range(len(reads)), key=completion_indices.__getitem__, reverse=True):
+                while next_read < len(later_reads) and later_reads[next_read].msg_index > completion_indices[index]:
+                    coverage.add(later_reads[next_read])
+                    next_read += 1
+                if index not in protected and states[index] == ReadState.FRESH and coverage.covers(reads[index]):
+                    states[index] = ReadState.SUPERSEDED
 
-        for read_op in reads:
-            if protected_from is not None and read_op.msg_index >= protected_from:
-                classifications.append(
-                    ReadClassification(
-                        msg_index=read_op.msg_index,
-                        tool_call_id=read_op.tool_call_id,
-                        file_path=file_path,
-                        state=ReadState.FRESH,
-                        content_size=read_op.content_size,
-                    )
-                )
-                continue
-
-            # Check stale: any edit/write after this read?
-            is_stale = config.compress_stale and any(e.msg_index > read_op.msg_index for e in edits)
-
-            # Check superseded: any later read that FULLY COVERS this read's range?
-            is_superseded = config.compress_superseded and any(
-                r.msg_index > read_op.msg_index and _read_covers(r, read_op) for r in reads
+        classifications.extend(
+            ReadClassification(
+                msg_index=read.msg_index,
+                tool_call_id=read.tool_call_id,
+                file_path=file_path,
+                state=states[index],
+                content_size=read.content_size,
             )
-
-            if is_stale:
-                state = ReadState.STALE
-            elif is_superseded:
-                state = ReadState.SUPERSEDED
-            else:
-                state = ReadState.FRESH
-
-            classifications.append(
-                ReadClassification(
-                    msg_index=read_op.msg_index,
-                    tool_call_id=read_op.tool_call_id,
-                    file_path=file_path,
-                    state=state,
-                    content_size=read_op.content_size,
-                )
-            )
-
+            for index, read in enumerate(reads)
+        )
     return classifications
+
+
+def _protect_query_reads(
+    messages: list[dict[str, Any]], classifications: list[ReadClassification], terms: frozenset[str],
+) -> None:
+    """Keep historical query evidence available before lifecycle replacement."""
+    if not terms:
+        return
+    by_id = {item.tool_call_id: item for item in classifications if item.state != ReadState.FRESH}
+    if not by_id:
+        return
+    query = set(terms)
+
+    def protect(identifier: Any, payload: Any) -> None:
+        if not isinstance(identifier, str) or identifier not in by_id:
+            return
+        if isinstance(payload, list):
+            payload = "\n".join(block["text"] for block in payload if isinstance(block, dict)
+                                and block.get("type") in ("text", "input_text", "output_text")
+                                and isinstance(block.get("text"), str))
+        if isinstance(payload, str) and has_query_evidence(payload, query):
+            by_id[identifier].state = ReadState.FRESH
+
+    for message in messages:
+        if message.get("type") == "function_call_output":
+            protect(message.get("call_id"), message.get("output"))
+        elif message.get("role") == "tool":
+            protect(message.get("tool_call_id"), message.get("content"))
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    protect(block.get("tool_use_id"), block.get("content"))
 
 
 def _apply_lifecycle(
@@ -373,17 +524,14 @@ def _apply_lifecycle(
     store: Any | None,
 ) -> ReadLifecycleResult:
     """Replace stale/superseded Read content with markers."""
+    _protect_query_reads(messages, classifications, config.query_terms)
     # Build lookup: tool_call_id → classification (for non-fresh reads)
     replacements: dict[str, ReadClassification] = {
         c.tool_call_id: c for c in classifications if c.state != ReadState.FRESH
     }
 
-    if not replacements:
-        counts = {
-            ReadState.FRESH: len(classifications),
-            ReadState.STALE: 0,
-            ReadState.SUPERSEDED: 0,
-        }
+    if not replacements or not config.replace_reads:
+        counts = {state: sum(item.state == state for item in classifications) for state in ReadState}
         return ReadLifecycleResult(
             messages=messages,
             reads_total=len(classifications),
@@ -411,22 +559,25 @@ def _apply_lifecycle(
         content = msg.get("content", "")
 
         # OpenAI format: role=tool with tool_call_id
-        if role == "tool":
-            tc_id = msg.get("tool_call_id", "")
-            classification = replacements.get(tc_id)
-            if classification and isinstance(content, str):
+        native_output = msg.get("type") == "function_call_output"
+        if role == "tool" or native_output:
+            payload_field = "output" if native_output else "content"
+            payload = msg.get(payload_field)
+            tc_id = msg.get("call_id" if native_output else "tool_call_id", "")
+            classification = replacements.get(tc_id) if isinstance(tc_id, str) else None
+            if classification and isinstance(payload, str):
                 replaced, marker, ccr_hash = _replace_content(
-                    content, classification, config, store
+                    payload, classification, config, store
                 )
                 if replaced:
-                    result_messages.append({**msg, "content": marker})
+                    result_messages.append({**msg, payload_field: marker})
                     transforms.append(
                         f"read_lifecycle:{classification.state.value}:{classification.file_path}"
                     )
                     if ccr_hash:
                         ccr_hashes.append(ccr_hash)
-                        originals[ccr_hash] = content
-                    bytes_before += len(content.encode("utf-8"))
+                        originals[ccr_hash] = payload
+                    bytes_before += len(payload.encode("utf-8"))
                     bytes_after += len(marker.encode("utf-8"))
                     continue
 

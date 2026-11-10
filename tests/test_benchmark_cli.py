@@ -5,8 +5,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
-def test_benchmark_cli_emits_task_verified_evidence_with_explicit_runner(
+
+def test_benchmark_cli_keeps_runner_evidence_without_promoting_composite(
     tmp_path: Path,
 ):
     fixture = tmp_path / "trace.json"
@@ -14,7 +16,7 @@ def test_benchmark_cli_emits_task_verified_evidence_with_explicit_runner(
         json.dumps(
             {
                 "description": "executable task",
-                "messages": [{"role": "user", "content": "important constraint"}],
+                "messages": [{"role": "assistant", "content": "important constraint"}, {"role": "user", "content": "Run the task."}],
             }
         ),
         encoding="utf-8",
@@ -79,7 +81,13 @@ json.dump(
     assert report["metadata"]["repeat"] == 1
     assert report["metadata"]["strategy_definitions"]["legroom"]["configuration_recorded"] is True
     assert report["metadata"]["evaluator"]["implementation"].endswith("CompositeTaskEvaluator")
-    assert all(point["quality_evidence"] == "task_verified" for point in report["points"])
+    assert all(point["quality_evidence"] == "heuristic" for point in report["points"])
+    for point in report["points"]:
+        components = point["task_details"]["evaluations"]
+        verified = [component for component in components if component["kind"] == "task_verified"]
+        assert len(verified) == 1
+        assert verified[0]["passed"] is True
+        assert verified[0]["details"]["action"] == "edit"
     assert all(point["task_passed"] for point in report["points"])
 
 
@@ -107,3 +115,90 @@ def test_budget_sweep_cli_rejects_invalid_fraction():
     ], cwd=project_root, capture_output=True, text=True)
     assert completed.returncode == 2
     assert "retained fractions" in completed.stderr
+
+
+def test_local_ml_benchmark_rejects_missing_artifacts_without_emitting_results(tmp_path):
+    project_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run([
+        sys.executable, 'benchmarks/run_ml_benchmark.py', '--json',
+        '--model-path', str(tmp_path / 'missing.onnx'),
+        '--tokenizer-path', str(tmp_path / 'missing-tokenizer.json'),
+    ], cwd=project_root, capture_output=True, text=True)
+    assert completed.returncode == 2
+    assert completed.stdout == ''
+    assert 'local ML inference is unavailable' in completed.stderr
+
+
+@pytest.mark.parametrize('option,value', [
+    ('--retention-threshold', 'nan'), ('--retention-threshold', '1.1'),
+    ('--min-compression-ratio', '1'), ('--min-compression-ratio', '-0.1'),
+])
+def test_local_ml_benchmark_rejects_invalid_settings_before_artifact_access(tmp_path, option, value):
+    project_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run([
+        sys.executable, 'benchmarks/run_ml_benchmark.py', '--json', option, value,
+        '--model-path', str(tmp_path / 'missing.onnx'),
+    ], cwd=project_root, capture_output=True, text=True)
+    assert completed.returncode == 2
+    assert completed.stdout == ''
+    assert option + ' must be finite' in completed.stderr
+    assert 'local ML inference is unavailable' not in completed.stderr
+
+
+@pytest.mark.parametrize('budgeted', [False, True])
+@pytest.mark.parametrize('drop_evidence', [False, True])
+def test_external_compressor_cli_uses_same_grader_and_reports_unmet_budget(tmp_path, budgeted, drop_evidence):
+    import shlex
+
+    fixture = tmp_path / 'trace.json'
+    fixture.write_text(json.dumps({'description': 'external baseline', 'messages': [
+        {'role': 'assistant', 'content': 'Source evidence. ' * 100},
+        {'role': 'user', 'content': 'Summarize.'},
+    ]}))
+    suite = tmp_path / 'suite.json'
+    suite.write_text(json.dumps({'schema_version': 1, 'name': 'external',
+                                 'fixtures': [{'path': fixture.name, 'expected_terms': ['Source evidence']}]}))
+    runner = tmp_path / 'baseline.py'
+    output_expression = "[]" if drop_evidence else "r['messages']"
+    runner.write_text("import json,sys\nr=json.load(sys.stdin)\njson.dump({'messages':" + output_expression + "},sys.stdout)\n")
+    command = shlex.join([sys.executable, str(runner)])
+    args = [sys.executable, 'benchmarks/run_benchmark.py', '--json', '--repeat', '1', '--suite', str(suite),
+            '--strategies', 'external', '--external-compressor-command', f'external={command}']
+    if budgeted:
+        args += ['--budget-fractions', '0.25']
+    completed = subprocess.run(args, cwd=Path(__file__).parents[1], capture_output=True, text=True, check=True)
+    document = json.loads(completed.stdout)
+    report = document['budget_sweep'][0] if budgeted else document
+    point, = report['points']
+    assert point['quality_evidence'] == 'heuristic'
+    if drop_evidence:
+        assert point['tokens_after'] == 0
+        assert point['task_passed'] is False
+        assert point['invariant_score'] < 1
+    else:
+        assert point['tokens_after'] == point['tokens_before']
+        assert point['task_passed']
+    if budgeted:
+        assert point['budget_met'] is drop_evidence
+    configuration = report['metadata']['strategy_definitions']['external']['external_compressor_config']
+    assert configuration['command'] == [sys.executable, str(runner)]
+    assert configuration['protocol'] == 'compressor_json_stdio_v1'
+    assert bool(report['qualified_quality_token_frontier']) is (not drop_evidence and not budgeted)
+
+
+@pytest.mark.parametrize('options, diagnostic', [
+    ([], 'local semantic inference unavailable'),
+    (['--threshold', 'nan'], 'threshold must be finite'),
+    (['--threshold', '1.1'], 'threshold must be finite'),
+    (['--repeat', '0'], 'repeat must be positive'),
+])
+def test_semantic_benchmark_refuses_unmeasured_results(tmp_path, options, diagnostic):
+    project_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run([
+        sys.executable, 'benchmarks/run_semantic_benchmark.py', *options,
+        '--model-path', str(tmp_path / 'missing.onnx'),
+        '--tokenizer-path', str(tmp_path / 'missing-tokenizer.json'),
+    ], cwd=project_root, capture_output=True, text=True)
+    assert completed.returncode == 2
+    assert completed.stdout == ''
+    assert diagnostic in completed.stderr

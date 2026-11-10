@@ -230,3 +230,27 @@ def test_versioned_csv_export_round_trips_through_the_full_pipeline():
     fixture = next(value for value in suite.fixtures if value.name == "csv_cell_evidence")
     assert suite.evaluator.evaluate(fixture, result.messages).passed
     assert result.tokens_saved > 0
+
+
+def test_repeated_row_selection_uses_actual_compact_serialization_cost():
+    import json
+
+    from legroom.analysis.tokenizer import count_tokens
+    from legroom.compressors.csv_compressor import expand_table, parse_table
+
+    for delimiter in (",", "\t", "|"):
+        source = delimiter.join(("label", "category")) + "\n" + "".join(
+            delimiter.join(("alpha beta" if group % 2 == 0 else "gamma delta",
+                            "historical archival observation category")) + "\n"
+            for group in range(10) for _ in range(3)
+        )
+        result = CSVCompressor().compress(source)
+        matrix = json.loads(result.compressed)
+        assert len(matrix['rows']) == 10
+        assert all(row['repeat'] == 3 for row in matrix['rows'])
+        assert parse_table(expand_table(result.compressed)) == parse_table(source)
+        # The prior spaced-JSON estimate left these three-row runs literal.
+        literal = {**matrix, 'rows': [row['values'] for row in matrix['rows']
+                                     for _ in range(row['repeat'])]}
+        old = json.dumps(literal, ensure_ascii=False, separators=(',', ':'))
+        assert count_tokens(result.compressed) < count_tokens(old)

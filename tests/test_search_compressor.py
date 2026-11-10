@@ -81,3 +81,24 @@ def test_prose_timestamps_are_not_interpreted_as_search_rows():
     content = "\n".join(f"Observation at 09:{i:02d}:00 was normal." for i in range(10))
     assert ContentDetector().detect(content) != "search"
     assert SearchCompressor().compress(content).compressed == content
+
+
+def test_compact_search_layout_preserves_row_values_and_reduces_framing():
+    from legroom.analysis.tokenizer import count_tokens
+
+    path = "src/very/long/directory/source.py"
+    bodies = ["  alpha=1  ", "beta=2", "\tgamma=3", "delta=4  "]
+    numbers = ["003", "001", "001", "007"]
+    rows = [f"{path}:{number}:{body}" for number, body in zip(numbers, bodies, strict=True)]
+    original = "\n".join(rows)
+    previous_layout = "\n".join([path, *[f"  {number}: {body}"
+                               for number, body in zip(numbers, bodies, strict=True)]])
+    result = SearchCompressor().compress(original)
+    compact = "\n".join([path, *[f"{number}: {body}"
+                        for number, body in zip(numbers, bodies, strict=True)]])
+    assert result.compressed == compact
+    assert count_tokens(compact) < count_tokens(previous_layout)
+    # Only added framing is removed; source indentation and trailing spaces survive.
+    restored = [f"{path}:{line.partition(': ')[0]}:{line.partition(': ')[2]}"
+                for line in result.compressed.split("\n")[1:]]
+    assert restored == rows

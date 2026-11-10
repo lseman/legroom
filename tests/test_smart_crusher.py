@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from legroom.compressors.smart_crusher import SmartCrusher, SmartCrusherConfig
 
 
@@ -290,3 +292,54 @@ def test_natural_query_keeps_literal_record_through_public_pipeline():
         assert (target in json.loads(result.messages[0]['content'])) is aware
         assert json.loads(expand_records(result.messages[0]['content'])) == rows
         assert result.tokens_saved > 0
+
+
+@pytest.mark.parametrize('label', ['東京の観測記録', 'Café́ résumé', 'ملاحظات المصدر'])
+def test_unicode_record_matrix_saves_tokens_without_ascii_escape_inflation(label):
+    from legroom.compressors.smart_crusher import expand_records
+
+    rows = [{'record_id': f'row_{i}', 'category': label,
+             'description': f'{label} {i}', 'status': label} for i in range(30)]
+    source = json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
+    result = SmartCrusher().compress(source)
+    assert result.tokens_saved > 0
+    assert label in result.compressed
+    assert r'\u' not in result.compressed
+    assert json.loads(expand_records(result.compressed)) == rows
+
+
+def test_unpaired_surrogate_json_remains_source_preserving():
+    rows = [{'id': i, 'value': '\ud800'} for i in range(10)]
+    source = json.dumps(rows, separators=(',', ':'))
+    result = SmartCrusher().compress(source)
+    assert result.compressed == source
+    assert result.tokens_saved == 0
+
+
+def test_varying_field_detection_matches_canonical_json_comparison():
+    import random
+    from copy import deepcopy
+
+    random = random.Random(881)
+    choices = [None, True, False, 1, 1.0, -0.0, 0.0, "Café", "Cafe\u0301",
+               [True, {"value": -0.0}], [1, {"value": 0.0}],
+               {"left": 1, "right": [None, "source"]},
+               {"right": [None, "source"], "left": 1}]
+    for _ in range(300):
+        rows = [{f'field{i}': deepcopy(random.choice(choices)) for i in range(8)
+                 if random.random() > 0.15} for _ in range(10)]
+        constant = deepcopy(random.choice(choices))
+        for row in rows:
+            row['constant'] = deepcopy(constant)
+        keys = dict.fromkeys(key for row in rows for key in row)
+        expected = [key for key in keys if len({json.dumps(row[key], sort_keys=True,
+                    separators=(',', ':')) for row in rows if key in row}) > 1]
+        original = deepcopy(rows)
+        assert SmartCrusher()._find_varying_fields(rows) == expected
+        assert rows == original
+
+
+@pytest.mark.parametrize('left,right', [(True, 1), (1, 1.0), (-0.0, 0.0),
+                                        ([True], [1]), ({'value': -0.0}, {'value': 0.0})])
+def test_varying_fields_keep_json_types_and_signed_zero_distinct(left, right):
+    assert SmartCrusher()._find_varying_fields([{'value': left}, {'value': right}]) == ['value']

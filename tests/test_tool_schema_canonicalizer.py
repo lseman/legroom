@@ -40,10 +40,10 @@ class TestCanonicalizeValue:
         assert list(result["z"].keys()) == ["a", "b"]
         assert list(result.keys()) == ["a", "z"]
 
-    def test_float_to_int(self, canonicalizer):
-        """Floats that are integers should become ints."""
-        assert canonicalizer._canonicalize_value(1.0) == 1
-        assert canonicalizer._canonicalize_value(0.0) == 0
+    def test_float_types_are_preserved(self, canonicalizer):
+        """Schema defaults retain floating-point types even at integral values."""
+        assert type(canonicalizer._canonicalize_value(1.0)) is float
+        assert type(canonicalizer._canonicalize_value(0.0)) is float
         assert canonicalizer._canonicalize_value(1.5) == 1.5
         assert canonicalizer._canonicalize_value(-3.14) == -3.14
 
@@ -257,3 +257,29 @@ class TestKvCacheBenefit:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_schema_body_preserves_float_defaults_and_signed_zero(canonicalizer):
+    import math
+
+    body = {'tools': [{'function': {'parameters': {'default': -0.0, 'maximum': 1.0}, 'name': 'measure'},
+                       'type': 'function'}]}
+    result = canonicalizer.canonicalize_body(body)
+    parameters = result.body['tools'][0]['function']['parameters']
+    assert type(parameters['maximum']) is float
+    assert type(parameters['default']) is float
+    assert math.copysign(1, parameters['default']) == -1
+    assert math.copysign(1, body['tools'][0]['function']['parameters']['default']) == -1
+
+
+@pytest.mark.parametrize('source', [
+    '{"z":1,"z":2}', '{"default":NaN}', '{"default":Infinity}', '{"default":1e9999}',
+])
+def test_ambiguous_or_nonfinite_schema_strings_pass_through(canonicalizer, source):
+    assert canonicalizer.canonicalize_json_string(source) == source
+
+
+def test_schema_string_canonicalization_preserves_exact_numeric_literals(canonicalizer):
+    source = '{ "z": [1.0,-0.0,1e-9999,0.12345678901234567890123456789], "a": 1 }'
+    expected = '{"a":1,"z":[1.0,-0.0,1e-9999,0.12345678901234567890123456789]}'
+    assert canonicalizer.canonicalize_json_string(source) == expected

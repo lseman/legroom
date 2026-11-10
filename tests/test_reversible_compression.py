@@ -23,6 +23,7 @@ def _stale_reads(count=2):
             {"role": "assistant", "tool_calls": [{"id": f"edit_{i}", "type": "function", "function": {
                 "name": "Edit", "arguments": json.dumps({"file_path": f"archive_{i}.py"}),
             }}]},
+            {"role": "tool", "tool_call_id": f"edit_{i}", "content": "Edit completed."},
         ])
     messages.append({"role": "user", "content": "Review the changes."})
     return messages
@@ -94,7 +95,7 @@ def test_pipeline_retrieval_is_exact_and_does_not_mutate_caller_policy():
     assert len(result.metadata["ccr_hashes"]) == 2
     for message in result.messages:
         call_id = message.get("tool_call_id")
-        if call_id is not None:
+        if isinstance(call_id, str) and call_id.startswith("read_"):
             expected = next(item["content"] for item in original if item.get("tool_call_id") == call_id)
             hashes = parse_markers(message["content"])
             assert len(hashes) == 1
@@ -191,6 +192,7 @@ def test_anthropic_tool_blocks_have_verified_retrieval():
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "read", "content": original}]},
         {"role": "assistant", "content": [{"type": "tool_use", "id": "edit", "name": "Edit",
                                            "input": {"file_path": "source.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "edit", "content": "Edit completed."}]},
     ]
     store = CompressionStore()
     result = classify_reads(messages, ReadLifecycleConfig(), store)
@@ -309,3 +311,82 @@ def test_failed_byte_admission_keeps_live_entries_and_exact_accounting():
     assert store.retrieve(third) == "third"
     assert store.get_stats()["total_bytes"] == 8
     assert store.get_stats()["evictions"] == 2
+
+
+def test_marker_scanning_covers_native_and_block_form_tool_text():
+    messages = [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Retrieve original: hash=abc123'}]},
+        {'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Retrieve original: hash=def456'}]},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'read', 'content': [
+            {'type': 'text', 'text': 'Retrieve original: hash=abc123'},
+            {'type': 'text', 'text': 'Retrieve original: hash=123abc'},
+            {'type': 'image', 'text': 'Retrieve original: hash=000000'},
+        ]}]},
+    ]
+    assert CCRToolInjector().scan_for_markers(messages) == ['abc123', 'def456', '123abc']
+
+
+@pytest.mark.parametrize('parts', [None, 17, True, {'text': 'hash=000000'}, 'hash=000000'])
+@pytest.mark.parametrize('block_type', [[], {}, None, 17])
+def test_malformed_provider_extensions_do_not_hide_valid_retrieval_markers(parts, block_type):
+    messages = [
+        {'role': 'assistant', 'content': [
+            {'type': block_type, 'text': 'Retrieve original: hash=000000'},
+            {'type': 'tool_result', 'tool_use_id': 'read', 'content': [
+                {'type': block_type, 'text': 'Retrieve original: hash=000000'},
+                {'type': 'text', 'text': 'Retrieve original: hash=abc123'},
+            ]},
+            {'type': 'output_text', 'text': 'Retrieve original: hash=def456'},
+        ], 'parts': parts},
+        {'role': 'model', 'parts': [None, {'text': 'Retrieve original: hash=123abc'}]},
+    ]
+    original = deepcopy(messages)
+    injector = CCRToolInjector()
+    assert injector.scan_for_markers(messages) == ['abc123', 'def456', '123abc']
+    assert messages == original
+    assert injector.scan_for_markers([{'role': 'assistant', 'content': 'No markers.'}]) == []
+
+
+@pytest.mark.parametrize('key', ['', 'ABC123', 'hash-key', 'abc123\n', 'a' * 65, True, 123, [], {}])
+def test_invalid_explicit_keys_do_not_evict_existing_retrieval_content(key):
+    store = CompressionStore(max_entries=1)
+    existing = store.store('Existing exact original.', 'short')
+    before = store.get_stats()
+    with pytest.raises(ValueError, match='explicit_hash'):
+        store.store('New original.', '', explicit_hash=key)
+    assert store.get_stats() == before
+    assert store.retrieve(existing) == 'Existing exact original.'
+
+
+@pytest.mark.parametrize('key', ['a', 'abc123', 'a' * 64])
+@pytest.mark.parametrize('template', ['<<ccr:{}>>', '[2 items compressed. hash={}]', 'Retrieve original: hash={}'])
+def test_explicit_keys_roundtrip_through_marker_parsing_and_storage(key, template):
+    store = CompressionStore()
+    stored = store.store('Exact original.', '', explicit_hash=key)
+    assert stored == key
+    assert parse_markers(template.format(stored)) == [key]
+    assert store.retrieve(stored) == 'Exact original.'
+
+
+@pytest.mark.parametrize('key', ['abc123xyz', 'abc123ABC', 'abc123_name', 'abc123é', 'a' * 65])
+@pytest.mark.parametrize('template', ['<<ccr:{}>>', '[2 items compressed. hash={}]', 'Retrieve original: hash={}'])
+def test_malformed_marker_keys_cannot_resolve_a_valid_prefix(key, template):
+    store = CompressionStore()
+    store.store('Unrelated existing evidence.', '', explicit_hash='abc123')
+    marker = template.format(key)
+    assert parse_markers(marker) == []
+    assert CCRToolInjector().scan_for_markers([{'role': 'assistant', 'content': marker}], store=store) == []
+
+
+@pytest.mark.parametrize('suffix', ['', '.', ',', ']', ')', '\n', ' next instruction'])
+def test_complete_lifecycle_marker_keys_allow_normal_prose_delimiters(suffix):
+    assert parse_markers('Retrieve original: hash=abc123' + suffix) == ['abc123']
+
+
+def test_retrieval_argument_length_boundary_preserves_valid_keys():
+    from legroom.ccr.marker_resolution import parse_retrieval_arguments
+
+    arguments = '{"hash":"abc123"}'
+    assert parse_retrieval_arguments(arguments.ljust(4096)) == 'abc123'
+    assert parse_retrieval_arguments(arguments.ljust(4097)) is None
+    assert parse_retrieval_arguments(None) is None

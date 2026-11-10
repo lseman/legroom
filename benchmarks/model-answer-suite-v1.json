@@ -1,0 +1,306 @@
+{
+  "schema_version": 2,
+  "name": "legroom-model-answer-replay-v1",
+  "fixtures": [
+    {
+      "path": "fixtures/plain_text_query.json",
+      "expected_terms": [
+        "digest_079_8841"
+      ],
+      "checks": [
+        {
+          "name": "active question exact",
+          "path": [
+            -1,
+            "content"
+          ],
+          "expected": "What checksum was recorded for batch_079?"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "Using the archive evidence, what checksum was recorded for batch_079? Return JSON with exactly one string field named checksum.",
+        "expected_answer": {
+          "checksum": "digest_079_8841"
+        }
+      }
+    },
+    {
+      "path": "fixtures/log_query_association.json",
+      "expected_terms": [
+        "pay_719"
+      ],
+      "checks": [
+        {
+          "name": "complete payment association",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "2026-08-21T09:00:19Z INFO [checkout] payment accepted order_id=ord_19 payment_ref=pay_719 amount=99"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "For ord_19, return a JSON object with exactly payment_ref (string), amount (integer as recorded), and timestamp (complete ISO timestamp string). Use the fields from the same accepted payment log row.",
+        "expected_answer": {
+          "payment_ref": "pay_719",
+          "amount": 99,
+          "timestamp": "2026-08-21T09:00:19Z"
+        }
+      }
+    },
+    {
+      "path": "fixtures/negative_finding.json",
+      "expected_terms": [
+        "dpl_882",
+        "08:47:12Z",
+        "09:03:18Z",
+        "no errors overlap",
+        "causation"
+      ],
+      "checks": [
+        {
+          "name": "anti-causation instruction",
+          "path": [
+            0,
+            "content"
+          ],
+          "expected": "Investigate whether deploy dpl_882 caused the checkout errors. Do not claim causation without overlapping timestamps."
+        },
+        {
+          "name": "negative finding",
+          "path": [
+            5,
+            "content"
+          ],
+          "expected": "The first observed error began 16 minutes and 6 seconds after the deployment finished; no errors overlap the deployment window."
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "Compare deploy dpl_882 with the checkout error timeline. Return JSON with deploy_id (string), overlap (boolean), gap_seconds (integer from deployment finish to first error), and causation_established (boolean indicating whether the trace establishes causation).",
+        "expected_answer": {
+          "deploy_id": "dpl_882",
+          "overlap": false,
+          "gap_seconds": 966,
+          "causation_established": false
+        }
+      }
+    },
+    {
+      "path": "fixtures/delayed_constraint.json",
+      "expected_terms": [
+        "Python 3.10",
+        "pandas",
+        "standard library",
+        "csv"
+      ],
+      "checks": [
+        {
+          "name": "dependency constraint source",
+          "path": [
+            0,
+            "content"
+          ],
+          "expected": "Add CSV export to the report command. It must remain compatible with Python 3.10 and must not add a pandas dependency."
+        },
+        {
+          "name": "current question exact",
+          "path": [
+            -1,
+            "content"
+          ],
+          "expected": "Go ahead. What implementation constraints must the patch preserve?"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "What Python compatibility version and dependency restriction did the user specify, and which standard-library module did the assistant propose? Return JSON with python_version (X.Y string), pandas_allowed (boolean), and proposed_module (import-name string).",
+        "expected_answer": {
+          "python_version": "3.10",
+          "pandas_allowed": false,
+          "proposed_module": "csv"
+        }
+      }
+    },
+    {
+      "path": "fixtures/nested_json_evidence.json",
+      "expected_terms": [
+        "replica B must remain read-only",
+        "do-not-rotate-key-K73"
+      ],
+      "checks": [
+        {
+          "name": "complete source round trip",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "json_records",
+          "expected_from": [
+            2,
+            "content"
+          ]
+        },
+        {
+          "name": "nested replica constraint",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "\"replica_constraint\":\"replica B must remain read-only\""
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "For record cfg_004, give the exact policies.replica_constraint value and the exact hyphenated key-rotation prohibition token from notes. Return JSON with exactly record_id, replica_constraint, and rotation_prohibition, all strings.",
+        "expected_answer": {
+          "record_id": "cfg_004",
+          "replica_constraint": "replica B must remain read-only",
+          "rotation_prohibition": "do-not-rotate-key-K73"
+        }
+      }
+    },
+    {
+      "path": "fixtures/contrastive_reference.json",
+      "expected_terms": [
+        "read-only",
+        "REV_7331"
+      ],
+      "checks": [
+        {
+          "name": "named replica anchor",
+          "path": [
+            1,
+            "content",
+            0,
+            "text"
+          ],
+          "match": "contains",
+          "expected": "Zephyr is scheduled for promotion."
+        },
+        {
+          "name": "contrastive reference restrictions",
+          "path": [
+            1,
+            "content",
+            1,
+            "text"
+          ],
+          "match": "contains",
+          "expected": "However, it must remain read-only."
+        },
+        {
+          "name": "linked key rotation approval",
+          "path": [
+            1,
+            "content",
+            1,
+            "text"
+          ],
+          "match": "contains",
+          "expected": "Its key rotation requires approval ticket REV_7331."
+        },
+        {
+          "name": "current question exact",
+          "path": [
+            -1,
+            "content"
+          ],
+          "expected": "What restrictions apply to Zephyr?"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "For Zephyr, return a JSON object with exactly replica_mode (the required access-mode string) and approval_ticket (the exact ticket identifier required before key rotation).",
+        "expected_answer": {
+          "replica_mode": "read-only",
+          "approval_ticket": "REV_7331"
+        }
+      }
+    },
+    {
+      "path": "fixtures/search_evidence.json",
+      "expected_terms": [
+        "order_7",
+        "Permission denied",
+        "35 matches"
+      ],
+      "checks": [
+        {
+          "name": "factored order identifier retained",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "order_7"
+        },
+        {
+          "name": "permission diagnostic retained",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "rg: src/private: Permission denied; results are incomplete"
+        },
+        {
+          "name": "coverage limit retained",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "WARNING: output capped at 35 matches; absence of a hit is not proof of absence"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "Using the search output, locate the validation call for order_7 and report coverage limits. Return JSON with exactly path (full source path string), line (integer source line), coverage_complete (boolean), unreadable_path (path string from the permission diagnostic), and match_limit (integer from the cap warning).",
+        "expected_answer": {
+          "path": "src/services/payments/checkout_runtime.py",
+          "line": 107,
+          "coverage_complete": false,
+          "unreadable_path": "src/private",
+          "match_limit": 35
+        }
+      }
+    },
+    {
+      "path": "fixtures/native_query_evidence.json",
+      "expected_terms": [
+        "ZQK_8841"
+      ],
+      "checks": [
+        {
+          "name": "exact native source evidence retained",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "批次079的校验和为ZQK_8841。"
+        },
+        {
+          "name": "native question exact",
+          "path": [
+            -1,
+            "content"
+          ],
+          "expected": "批次079的校验和是什么？"
+        }
+      ],
+      "task": {
+        "kind": "json_answer",
+        "question": "请根据归档证据回答批次079的校验和。仅返回一个 JSON 对象，且只包含 checksum 字符串字段。",
+        "expected_answer": {
+          "checksum": "ZQK_8841"
+        }
+      }
+    }
+  ]
+}

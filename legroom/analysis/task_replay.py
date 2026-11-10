@@ -8,6 +8,7 @@ commands implicitly.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .evaluation import Fixture, Messages, TaskEvaluation
+from .subprocess_io import process_environment, run_bounded_process, validate_process_options
 
 _MAX_CAPTURE_BYTES = 1_000_000
 _MAX_DETAIL_CHARS = 4_000
@@ -52,8 +54,12 @@ class TaskRunResult:
     details: dict[str, Any]
 
     def __post_init__(self) -> None:
-        if not 0 <= self.score <= 1:
-            raise ValueError("task run score must be between 0 and 1")
+        if isinstance(self.score, bool) or not isinstance(self.score, (int, float)) or not 0 <= self.score <= 1:
+            raise ValueError("task run score must be numeric and between 0 and 1")
+        if not isinstance(self.passed, bool):
+            raise ValueError("task run passed must be boolean")
+        if not isinstance(self.details, dict):
+            raise ValueError("task run details must be an object")
 
 
 class TaskRunner(Protocol):
@@ -94,28 +100,15 @@ class SubprocessTaskRunner:
         cwd: Path | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> None:
-        if not command or not all(isinstance(part, str) and part for part in command):
-            raise ValueError("task runner command must contain non-empty arguments")
-        if timeout_seconds <= 0:
-            raise ValueError("task runner timeout must be positive")
-        self.command = tuple(command)
+        self.command = validate_process_options(command, timeout_seconds, label="task runner")
         self.timeout_seconds = timeout_seconds
         self.cwd = cwd
-        self.environment = dict(environment) if environment is not None else None
+        self.environment = process_environment(environment, label="task runner")
 
     def run(self, request: TaskReplayRequest) -> TaskRunResult:
         payload = json.dumps(asdict(request), ensure_ascii=False)
         try:
-            completed = subprocess.run(
-                self.command,
-                input=payload,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=self.timeout_seconds,
-                cwd=self.cwd,
-                env=self.environment,
-            )
+            completed = self._run_bounded(payload)
         except subprocess.TimeoutExpired:
             return TaskRunResult(
                 0.0,
@@ -130,7 +123,10 @@ class SubprocessTaskRunner:
         if len(stdout.encode("utf-8")) > _MAX_CAPTURE_BYTES:
             raise TaskRunnerProtocolError("task runner output exceeded 1 MB")
         try:
-            document = json.loads(stdout)
+            document = json.loads(
+                stdout, object_pairs_hook=_unique_result_object,
+                parse_constant=_reject_result_constant, parse_float=_finite_result_float,
+            )
         except json.JSONDecodeError as exc:
             if completed.returncode != 0:
                 return TaskRunResult(
@@ -156,6 +152,34 @@ class SubprocessTaskRunner:
                 "task runner reported passed=true with a non-zero exit code"
             )
         return TaskRunResult(result.score, result.passed, details)
+
+
+    def _run_bounded(self, payload: str) -> subprocess.CompletedProcess[str]:
+        return run_bounded_process(
+            self.command, payload, timeout_seconds=self.timeout_seconds, cwd=self.cwd,
+            environment=self.environment, error_type=TaskRunnerProtocolError, label="task runner",
+            max_capture_bytes=_MAX_CAPTURE_BYTES, max_detail_chars=_MAX_DETAIL_CHARS,
+        )
+
+
+def _unique_result_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise TaskRunnerProtocolError(f"duplicate task runner result field: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_result_constant(value: str) -> None:
+    raise TaskRunnerProtocolError(f"nonstandard task runner JSON constant: {value}")
+
+
+def _finite_result_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise TaskRunnerProtocolError("task runner JSON number must be finite")
+    return result
 
 
 def _parse_result(document: Any) -> TaskRunResult:

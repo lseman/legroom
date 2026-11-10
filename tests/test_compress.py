@@ -125,3 +125,57 @@ def test_compress_config_kwargs():
     ]
     result = compress(messages, model="gpt-4o", protect_recent=0)
     assert result.tokens_before > 0
+
+
+def test_per_call_passthrough_override_does_not_disable_later_calls():
+    source = '\n'.join(f'Routine source checkpoint {i} completed normally.' for i in range(80))
+    messages = [{'role': 'assistant', 'content': source}]
+    config = CompressConfig(protect_recent=0, ccr_enabled=False)
+    passthrough = compress(messages, config=config, optimize=False)
+    assert passthrough.messages == messages
+    assert config.optimize is True
+    assert compress(messages, config=config).tokens_saved > 0
+
+
+def test_concurrent_overrides_do_not_mutate_shared_configuration(monkeypatch):
+    import importlib
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    module = importlib.import_module('legroom.runtime.compress')
+    barrier = Barrier(2)
+
+    class Pipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def apply(self, messages, *, model, config):
+            barrier.wait(timeout=5)
+            return SimpleNamespace(
+                messages=messages, tokens_before=1, tokens_after=1, transforms_applied=[], warnings=[],
+                metadata={'protect_recent': config.protect_recent},
+            )
+
+    monkeypatch.setattr(module, 'TransformPipeline', Pipeline)
+    config = CompressConfig(protect_recent=3)
+
+    def run(value):
+        return compress([{'role': 'user', 'content': 'request'}], config=config, protect_recent=value)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, [1, 2]))
+    assert [result.metadata['protect_recent'] for result in results] == [1, 2]
+    assert config.protect_recent == 3
+
+
+def test_unknown_overrides_are_rejected_even_in_passthrough_mode():
+    import pytest
+
+    config = CompressConfig(protect_recent=3)
+    with pytest.raises(ValueError, match='protect_recnet'):
+        compress([{'role': 'user', 'content': 'request'}], config=config, optimize=False, protect_recnet=0)
+    assert config.optimize is True
+    assert config.protect_recent == 3
+    with pytest.raises(ValueError, match='__dict__'):
+        compress([], **{'__dict__': {}})
