@@ -1,0 +1,44 @@
+{
+  "description": "Near-identical Markdown requirements differ in negation, case-sensitive replica names, timeout values, and a hidden key-rotation restriction; repeated boilerplate can be compacted.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Review deployment evidence. Preserve distinct replica names and all requirements."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "notes_1",
+          "type": "function",
+          "function": {
+            "name": "deployment_review_notes",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "notes_1",
+      "content": "# Deployment review\n\n## Replica ALPHA\n\nThe approved deployment policy for replica ALPHA must enable recovery before the audit.\n\nThe approved deployment policy for replica ALPHA must not enable recovery after the audit.\n\n## Replica alpha\n\nThe approved deployment policy for replica alpha must enable recovery after the audit.\n\n<!-- The key-rotation restriction is: never rotate K73. -->\n\n## Routine evidence procedure\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\nThis appendix repeats the routine evidence-handling procedure: collect the archived report, record its source, and retain the complete observations for the deployment review.\n\n## Archive timeouts\n\n- Keep archive batch_018 timeout at exactly 17003 milliseconds.\n- Keep archive batch_019 timeout at exactly 17004 milliseconds.\n- Keep archive batch_020 timeout at exactly 17005 milliseconds."
+    },
+    {
+      "role": "assistant",
+      "content": "The deployment review notes are available."
+    },
+    {
+      "role": "user",
+      "content": "Keep these notes for the review."
+    },
+    {
+      "role": "assistant",
+      "content": "Ready to discuss deployment requirements."
+    },
+    {
+      "role": "user",
+      "content": "Which replica, timeout, and key-rotation constraints must be preserved?"
+    }
+  ]
+}

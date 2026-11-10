@@ -12,6 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from legroom.analysis.budget_evaluation import run_budget_sweep  # noqa: E402
 from legroom.analysis.evaluation import (  # noqa: E402
     CompositeTaskEvaluator,
     DeclaredChecksEvaluator,
@@ -28,6 +29,10 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--suite", type=Path, default=PROJECT_ROOT / "benchmarks" / "suite-v1.json")
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument(
+        "--budget-fractions",
+        help="Comma-separated fractions of original context tokens to retain, e.g. 0.25,0.5,0.75",
+    )
     parser.add_argument(
         "--strategies",
         help="Comma-separated strategy names; defaults to every strategy in the suite",
@@ -62,10 +67,26 @@ def main() -> int:
                 TaskRunnerEvaluator(runner),
             )
         )
-    report = EvaluationSuite.load(args.suite, evaluator=evaluator).run(
-        model=args.model, repeat=args.repeat, strategy_names=strategy_names
-    )
-    print(json.dumps(report.to_dict(), indent=2, sort_keys=True) if args.as_json else format_markdown(report))
+    suite = EvaluationSuite.load(args.suite, evaluator=evaluator)
+    if args.budget_fractions is not None:
+        try:
+            fractions = tuple(float(value.strip()) for value in args.budget_fractions.split(","))
+            reports = run_budget_sweep(
+                suite, model=args.model, repeat=args.repeat,
+                retained_fractions=fractions, strategy_names=strategy_names,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.as_json:
+            print(json.dumps({"schema_version": 1, "budget_sweep": [report.to_dict() for report in reports]}, indent=2, sort_keys=True))
+        else:
+            print("\n\n".join(
+                f"Retained-token target: {report.metadata['retained_fraction']:.0%}\n\n{format_markdown(report)}"
+                for report in reports
+            ))
+    else:
+        report = suite.run(model=args.model, repeat=args.repeat, strategy_names=strategy_names)
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True) if args.as_json else format_markdown(report))
     return 0
 
 

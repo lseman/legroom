@@ -178,7 +178,7 @@ def test_model_profile_does_not_override_explicit_config(monkeypatch: pytest.Mon
     )
     observed: list[int] = []
 
-    def capture(messages, config, *, model):
+    def capture(messages, config, *, model, protected_indices=None):
         observed.append(config.protect_recent)
         return messages
 

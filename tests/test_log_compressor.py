@@ -139,3 +139,43 @@ class TestSafety:
         result = LogCompressor().compress(content)
         assert "[12x]" in result.compressed
         assert "+4 more" in result.compressed
+
+
+def test_query_preserves_complete_row_and_field_relationships():
+    from legroom.analysis.query_relevance import extract_query_terms
+
+    lines = [
+        f"2026-08-21T09:00:{i:02d}Z INFO [checkout] payment accepted "
+        f"order_id=ord_{i} payment_ref=pay_{700 + i} amount={80 + i}"
+        for i in range(30)
+    ]
+    content = "\n".join(lines)
+    result = LogCompressor().compress(
+        content, query_terms=extract_query_terms("What payment_ref and amount belong to ord_19?")
+    )
+    assert lines[19] in result.compressed.splitlines()
+    assert result.tokens_saved > 0
+    assert lines[19] not in LogCompressor().compress(content).compressed.splitlines()
+
+
+def test_exact_runs_preserve_signal_lines_and_query_rows():
+    signal = "2026-08-21T09:00:00Z ERROR [checkout] gateway timeout order_id=ord_19"
+    query_row = "2026-08-21T09:00:01Z INFO [checkout] payment order_id=ord_19"
+    content = "\n".join([signal] * 7 + [query_row] * 7)
+    result = LogCompressor().compress(content, query_terms={"ord_19"})
+    assert result.compressed.splitlines().count(signal) == 7
+    assert result.compressed.splitlines().count(query_row) == 7
+
+
+def test_pipeline_preserves_repeated_query_rows_before_run_collapse():
+    from legroom import CompressConfig, compress
+
+    line = "2026-08-21T09:00:00Z INFO [checkout] payment order_id=ord_19"
+    messages = [
+        {"role": "tool", "tool_call_id": "logs", "content": "\n".join([line] * 12)},
+        {"role": "user", "content": "Show every payment entry for ord_19."},
+    ]
+    result = compress(messages, config=CompressConfig(
+        protect_recent=0, cross_turn_dedup_enabled=False, ccr_enabled=False,
+    ))
+    assert result.messages[0]["content"].splitlines().count(line) == 12

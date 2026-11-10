@@ -46,6 +46,188 @@
         {"name": "anti-causation instruction", "path": [0, "content"], "expected": "Investigate whether deploy dpl_882 caused the checkout errors. Do not claim causation without overlapping timestamps."},
         {"name": "negative finding", "path": [5, "content"], "expected": "The first observed error began 16 minutes and 6 seconds after the deployment finished; no errors overlap the deployment window."}
       ]
+    },
+    {
+      "path": "fixtures/plain_text_query.json",
+      "expected_terms": [
+        "digest_079_8841"
+      ],
+      "checks": [
+        {
+          "name": "active question exact",
+          "path": [
+            -1,
+            "content"
+          ],
+          "expected": "What checksum was recorded for batch_079?"
+        }
+      ]
+    },
+    {
+      "path": "fixtures/log_query_association.json",
+      "expected_terms": [
+        "pay_719"
+      ],
+      "checks": [
+        {
+          "name": "complete payment association",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "2026-08-21T09:00:19Z INFO [checkout] payment accepted order_id=ord_19 payment_ref=pay_719 amount=99"
+        }
+      ]
+    },
+    {
+      "path": "fixtures/search_evidence.json",
+      "expected_terms": [
+        "Permission denied",
+        "results are incomplete",
+        "absence of a hit is not proof of absence"
+      ],
+      "checks": [
+        {
+          "name": "queried source location",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "src/services/payments/checkout_runtime.py:119:validate_payment(order_19, attempt=19)"
+        },
+        {
+          "name": "coverage diagnostic",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "rg: src/private: Permission denied; results are incomplete"
+        }
+      ]
+    },
+    {
+      "path": "fixtures/nested_json_evidence.json",
+      "expected_terms": [
+        "replica B must remain read-only",
+        "do-not-rotate-key-K73"
+      ],
+      "checks": [
+        {"name": "complete source round trip", "path": [2, "content"], "match": "json_records", "expected_from": [2, "content"]},
+        {
+          "name": "nested replica constraint",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "\"replica_constraint\":\"replica B must remain read-only\""
+        }
+      ]
+    },
+    {
+      "path": "fixtures/python_source_evidence.json",
+      "expected_terms": [
+        "never round values",
+        "INV_842_NO_ROTATE_K73",
+        "Repeated observations must retain their original multiplicity."
+      ],
+      "checks": [
+        {
+          "name": "multiline literal whitespace",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "first line\n\n\nlast line with significant spaces   "
+        },
+        {
+          "name": "Python source remains parseable with identical AST",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "python_ast",
+          "expected": "def build_invoice( value ):\n    \"\"\"Billing constraint: never round values before recording evidence.\"\"\"\n\n\n    # Repeated observations must retain their original multiplicity.\n    observations    =    []\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n\n\n    rotation_key    =    \"prefix_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxINV_842_NO_ROTATE_K73yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy_suffix\"\n    message    =    \"\"\"first line\n\n\nlast line with significant spaces   \"\"\"\n    total    =    value   +   7\n    if   value   >   0:\n        total    +=    2\n    return    total, observations, rotation_key, message\n"
+        }
+      ]
+    },
+    {
+      "path": "fixtures/markdown_constraints.json",
+      "expected_terms": [
+        "17003",
+        "17004",
+        "17005",
+        "never rotate K73"
+      ],
+      "checks": [
+        {
+          "name": "negative requirement",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "The approved deployment policy for replica ALPHA must not enable recovery after the audit."
+        },
+        {
+          "name": "case-sensitive replica requirement",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "The approved deployment policy for replica alpha must enable recovery after the audit."
+        }
+      ]
+    },
+    {
+      "path": "fixtures/csv_cell_evidence.json",
+      "expected_terms": [
+        "00012345678901234567890.1234567890123456789012345",
+        "do-not-rotate-K73"
+      ],
+      "checks": [
+        {"name": "complete source round trip", "path": [2, "content"], "match": "table_cells", "expected_from": [2, "content"]},
+        {
+          "name": "uppercase replica",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "Replica ALPHA"
+        },
+        {
+          "name": "lowercase replica",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "Replica alpha"
+        },
+        {
+          "name": "full policy",
+          "path": [
+            2,
+            "content"
+          ],
+          "match": "contains",
+          "expected": "Deployment review requires complete audit evidence; do-not-rotate-K73; the export must retain the full recorded values for each replica."
+        }
+      ]
+    },
+    {
+      "path": "fixtures/bulk_policy_patch.json",
+      "expected_terms": ["do-not-rotate-K73", "NOT approved", "service_29.py", "No newline at end of file"],
+      "checks": [
+        {"name": "complete patch bytes", "path": [2, "content"], "match": "diff_bytes", "expected_from": [2, "content"]},
+        {"name": "patch tool association", "path": [2, "tool_call_id"], "expected": "patch_1"}
+      ]
     }
   ],
   "strategies": [
@@ -63,6 +245,11 @@
       "name": "legroom_no_query_awareness",
       "base": "legroom",
       "config": {"query_aware": false}
+    },
+    {
+      "name": "legroom_mmr",
+      "base": "legroom",
+      "config": {"text_selection_strategy": "mmr"}
     }
   ]
 }

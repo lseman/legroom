@@ -284,10 +284,14 @@ class CompressPhase:
         calibration_min_samples: int = 10,
         calibration_decay_factor: float = 0.95,
         calibration_output_path: str | None = None,
+        text_keep_ratio: float = 0.5,
+        text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
         self._router = ContentRouter(
             adaptive_sizing=adaptive_sizing,
             size_bias=size_bias,
+            text_keep_ratio=text_keep_ratio,
+            text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
             ml_model_path=ml_model_path,
             ml_tokenizer_path=ml_tokenizer_path,
@@ -331,17 +335,14 @@ class CompressPhase:
 
             original_content = content
 
-            # Try lossless compaction first. ContentDetector's vocabulary
-            # (json/log/search/code/text) doesn't line up 1:1 with
-            # compact_lossless's (log/grep/diff/text) — map the two
-            # hints that do correspond so the log/grep-specific
-            # transforms actually get a chance to run instead of always
-            # falling through to the hardcoded "text" no-op branch.
+            # Presentation escapes may be removed from terminal-like text,
+            # but are literal evidence in structured cells and source strings.
+            # Log/search compressors own row factoring and run collapse.
             detected = self._detector.detect(content)
-            lossless_hint = "grep" if detected == "search" else detected
-            compacted = compact_lossless(content, lossless_hint)
-            if compacted.transforms_applied:
-                content = compacted.compressed
+            if detected in {"text", "log", "search"}:
+                compacted = compact_lossless(content, "text")
+                if compacted.transforms_applied:
+                    content = compacted.compressed
 
             # Route through content router with model
             compressor_output = self._router.compress(
@@ -380,46 +381,43 @@ class CompressPhase:
                     content_type=content_type,
                     ratio=ratio,
                     success=True,
-                    quality_score=1.0,  # TODO: compute actual quality score
+                    quality_score=None,  # No downstream quality observation is available here.
                 )
         return {**msg, "content": content}
 
     def apply(
-        self, messages: list[dict[str, Any]], config: CompressConfig, model: str = "gpt-4o"
+        self, messages: list[dict[str, Any]], config: CompressConfig, model: str = "gpt-4o",
+        protected_indices: set[int] | None = None,
     ) -> list[dict[str, Any]]:
-        """Apply compression to messages with cache lookups.
+        """Compress eligible messages; protected content never enters a compressor.
 
-        Parallel execution: compresses messages in batches using a thread
-        pool. Each message's compression is independent, so this scales
-        with CPU cores. The shared cache is thread-safe via OrderedDict's
-        atomic operations.
+        Avoiding inference on protected messages is both cheaper and stronger
+        than transforming them and restoring their contents afterwards.
         """
-        query_terms = (
-            latest_query_terms(messages) if getattr(config, "query_aware", True) else set()
-        )
-
-        # Fast path: single message or no content — no parallelism needed
-        if len(messages) <= 1:
-            return [
-                self._compress_single(msg, query_terms, model) for msg in messages
-            ]
-
-        # Parallel compression using thread pool
-        result: list[dict[str, Any] | None] = [None] * len(messages)
-
+        query_terms = latest_query_terms(messages) if config.query_aware else set()
+        if protected_indices is None:
+            protected_indices = set(RiskPolicy().assess(
+                Conversation.from_mappings(messages)
+            ).protected_indices) if config.risk_policy_enabled else set()
+        protected = set(protected_indices)
+        protected.update(range(max(0, len(messages) - max(config.protect_recent, 0)), len(messages)))
+        eligible = [index for index in range(len(messages)) if index not in protected]
+        result = list(messages)
+        if len(eligible) <= 1:
+            for index in eligible:
+                result[index] = self._compress_single(messages[index], query_terms, model)
+            return result
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
             futures = {
-                executor.submit(self._compress_single, msg, query_terms, model): i
-                for i, msg in enumerate(messages)
+                executor.submit(self._compress_single, messages[index], query_terms, model): index
+                for index in eligible
             }
             for future in as_completed(futures):
-                idx = futures[future]
-                result[idx] = future.result()
-
-        return result  # type: ignore[return-value]
+                result[futures[future]] = future.result()
+        return result
 
 
-_THINKING_PATTERN = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINKING_PATTERN = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
 
 
 class ThinkingCompactor:
@@ -430,9 +428,10 @@ class ThinkingCompactor:
         result = []
         for msg in messages:
             content = msg.get("content", "")
-            if isinstance(content, str):
-                # Remove <think>...</think> blocks
-                content = _THINKING_PATTERN.sub("", content).strip()
+            if msg.get("role") == "assistant" and isinstance(content, str):
+                # Only a leading assistant reasoning block is eligible. Tool
+                # output and inline/fenced examples are task evidence.
+                content = _THINKING_PATTERN.sub("", content, count=1)
             result.append({**msg, "content": content})
         return result
 
@@ -499,6 +498,8 @@ class TransformPipeline:
         strict: bool = False,
         stable_prefix_cache_enabled: bool = False,
         stable_prefix_cache_maxsize: int = 64,
+        text_keep_ratio: float = 0.5,
+        text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
         self.compress_enabled = compress_enabled
         self.cache_align_enabled = cache_align_enabled
@@ -521,6 +522,8 @@ class TransformPipeline:
         self.compressor = CompressPhase(
             adaptive_sizing=adaptive_sizing,
             size_bias=size_bias,
+            text_keep_ratio=text_keep_ratio,
+            text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
             ml_model_path=ml_model_path,
             ml_tokenizer_path=ml_tokenizer_path,
@@ -650,6 +653,7 @@ class TransformPipeline:
         reversible: bool = False,
         confidence: float = 1.0,
         allow_inflation: bool = False,
+        preserve_message_count: bool = True,
     ) -> list[dict[str, Any]]:
         """Run one existing transform through the common phase seam."""
         if transform_name.lower() in self._disabled_phases:
@@ -662,6 +666,7 @@ class TransformPipeline:
             reversible=reversible,
             confidence=confidence,
             allow_inflation=allow_inflation,
+            preserve_message_count=preserve_message_count,
         )
         outcome = PhaseRunner(strict=self.strict).run(
             phase,
@@ -753,7 +758,7 @@ class TransformPipeline:
         # blocks for the prefix and compute only the delta.
         prefix_cached = False
         prefix_kv_result: PrefixKVResult | None = None
-        if self._stable_prefix_cache is not None:
+        if self._stable_prefix_cache is not None and not self._disabled_phases:
             # Try cache first
             prefix_entry = self._stable_prefix_cache.get(
                 _spc_prefix_key(current_messages, model)
@@ -800,14 +805,9 @@ class TransformPipeline:
                 self.compression_store if lifecycle_enabled else None,
             )
             lifecycle_holder["result"] = lifecycle_result
-            warnings: tuple[str, ...] = ()
-            if lifecycle_result.reads_stale or lifecycle_result.reads_superseded:
-                warnings = (
-                    (
-                        f"read_lifecycle: {lifecycle_result.reads_stale} stale, "
-                        f"{lifecycle_result.reads_superseded} superseded reads compressed"
-                    ),
-                )
+            warnings = lifecycle_result.warnings
+            if lifecycle_result.transforms_applied:
+                warnings += (f"read_lifecycle: {len(lifecycle_result.transforms_applied)} read results compressed",)
             return PhaseProposal(
                 restore_policy(lifecycle_result.messages),
                 metadata={
@@ -1214,10 +1214,20 @@ class TransformPipeline:
                 name="Compression",
                 transform_name="compress",
                 messages=current_messages,
-                transform=lambda value: _preserve_phase_safe(
-                    current_messages,  # original before this phase
-                    self.compressor.apply(value, config, model=model),
-                    fresh_read_snapshots,
+                transform=lambda value: risk_policy.restore(
+                    current_messages,
+                    _preserve_phase_safe(
+                        current_messages,
+                        self.compressor.apply(
+                            value, config, model=model,
+                            protected_indices=set(risk_assessment.protected_indices) | {
+                                index for index, message in enumerate(value)
+                                if message.get("tool_call_id") in fresh_read_snapshots
+                            },
+                        ),
+                        fresh_read_snapshots,
+                    ),
+                    risk_assessment,
                 ),
                 model=model,
                 protected_spans=protected_spans,
@@ -1241,8 +1251,12 @@ class TransformPipeline:
         # Phase 5: CCR tool injection
         if self.ccr_enabled:
             def inject_ccr(value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                nonlocal ccr_hashes
                 injector = CCRToolInjector(provider="openai")
-                injector.scan_for_markers(value)
+                if self.compression_store is None:
+                    return value
+                injector.scan_for_markers(value, store=self.compression_store)
+                ccr_hashes = list(dict.fromkeys([*ccr_hashes, *injector.detected_hashes]))
                 if injector.has_compressed_content:
                     return injector.inject_system_instructions(value)
                 return value
@@ -1257,6 +1271,7 @@ class TransformPipeline:
                 reversible=True,
                 confidence=1.0,
                 allow_inflation=True,
+                preserve_message_count=False,
             )
 
         tokens_after = count_tokens_messages(current_messages, model)
@@ -1288,7 +1303,7 @@ class TransformPipeline:
         # (system prompt, tools, etc.) so the next request can reuse it
         # and get a byte-identical tokenized prefix — the key to llama.cpp
         # KV cache hits.
-        if self._stable_prefix_cache is not None and not prefix_cached:
+        if self._stable_prefix_cache is not None and not prefix_cached and not self._disabled_phases:
             # Extract the compressed prefix from current_messages
             compressed_prefix = [msg for msg in current_messages
                                  if _spc_is_stable(msg)]

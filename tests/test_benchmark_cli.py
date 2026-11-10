@@ -74,5 +74,36 @@ json.dump(
 
     report = json.loads(completed.stdout)
     assert len(report["points"]) == 2
+    assert report["metadata"]["corpus_sha256"]
+    assert report["metadata"]["source_sha256"]
+    assert report["metadata"]["repeat"] == 1
+    assert report["metadata"]["strategy_definitions"]["legroom"]["configuration_recorded"] is True
+    assert report["metadata"]["evaluator"]["implementation"].endswith("CompositeTaskEvaluator")
     assert all(point["quality_evidence"] == "task_verified" for point in report["points"])
     assert all(point["task_passed"] for point in report["points"])
+
+
+def test_budget_sweep_cli_reports_targets_feasibility_and_provenance():
+    project_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run([
+        sys.executable, "benchmarks/run_benchmark.py", "--json", "--repeat", "1",
+        "--budget-fractions", "0.25,0.5", "--strategies", "identity,head_tail_budget",
+    ], cwd=project_root, capture_output=True, text=True, check=True)
+    reports = json.loads(completed.stdout)["budget_sweep"]
+    assert len(reports) == 2
+    for report in reports:
+        assert report["metadata"]["corpus_sha256"]
+        assert report["metadata"]["source_sha256"]
+        assert report["metadata"]["dependency_versions"]["tiktoken"]
+        for point in report["points"]:
+            assert point["budget_met"] == (point["tokens_after"] <= point["token_budget"])
+    assert reports[0]["metadata"]["source_sha256"] == reports[1]["metadata"]["source_sha256"]
+
+
+def test_budget_sweep_cli_rejects_invalid_fraction():
+    project_root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run([
+        sys.executable, "benchmarks/run_benchmark.py", "--budget-fractions", "0,0.5",
+    ], cwd=project_root, capture_output=True, text=True)
+    assert completed.returncode == 2
+    assert "retained fractions" in completed.stderr

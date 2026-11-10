@@ -48,31 +48,21 @@ class TestYAMLCompressor:
         assert result.compressed == ""
         assert result.tokens_saved == 0
 
-    def test_removes_comments(self):
+    def test_preserves_comments(self):
         content = "# This is a comment\nkey: value  # inline comment"
         result = YAMLCompressor().compress(content)
-        assert "This is a comment" not in result.compressed
-        assert "inline comment" not in result.compressed
+        assert "This is a comment" in result.compressed
+        assert "inline comment" in result.compressed
 
-    def test_sorts_keys(self):
+    def test_preserves_mapping_order(self):
         content = "zebra: 1\napple: 2\nmango: 3"
-        result = YAMLCompressor().compress(content)
-        # Keys should be sorted alphabetically
-        lines = [
-            line
-            for line in result.compressed.split("\n")
-            if line.strip() and not line.startswith("[")
-        ]
-        if len(lines) >= 3:
-            # After sorting, key order should be alphabetical
-            keys = [line.split(":")[0].strip() for line in lines if ":" in line]
-            assert keys == sorted(keys)
+        assert YAMLCompressor().compress(content).compressed == content
 
     def test_compresses_long_values(self):
         long_val = "x" * 100
         content = f"key: {long_val}\nanother: value"
         result = YAMLCompressor().compress(content)
-        assert long_val not in result.compressed
+        assert long_val in result.compressed
 
     def test_preserves_short_values(self):
         content = "name: Alice\nage: 30\nactive: true"
@@ -83,7 +73,9 @@ class TestYAMLCompressor:
     def test_collapse_excessive_whitespace(self):
         content = "key: value\n\n\n\n\n\nanother: thing"
         result = YAMLCompressor().compress(content)
-        assert "\n\n\n\n" not in result.compressed
+        assert result.compressed_token_count <= result.original_token_count
+        assert "key: value" in result.compressed
+        assert "another: thing" in result.compressed
 
     def test_small_yaml_passes_through(self):
         content = "key: value\nother: thing"
@@ -130,3 +122,40 @@ class TestYAMLCompressorHangRegression:
         result = YAMLCompressor().compress(content)
         assert time.monotonic() - start < 5
         assert result.compressed
+
+
+def test_yaml_preserves_documents_aliases_types_and_repeated_items():
+    import yaml
+
+    content = """# Do not deploy before approval.
+---
+base: &base
+    enabled: false
+    identifier: '00123'
+    precise: 1.234567890123456789
+copy: *base
+items: [ALPHA, alpha, ALPHA]
+script: |+
+  echo '# keep this'
+
+
+---
+null
+---
+policy: !DeploymentGuard keep-all-characters
+"""
+    result = YAMLCompressor(max_string_chars=2).compress(content)
+    assert YAMLCompressor._signature(list(yaml.scan(result.compressed))) == YAMLCompressor._signature(list(yaml.scan(content)))
+    assert "# Do not deploy before approval." in result.compressed
+    assert "echo '# keep this'" in result.compressed
+    assert result.compressed_token_count <= result.original_token_count
+
+
+def test_yaml_preserves_duplicate_keys_and_invalid_source():
+    for content in ["key: ALPHA\nkey: alpha\nkey: ALPHA\n", "key: [broken\n"]:
+        assert YAMLCompressor().compress(content).compressed == content
+
+
+def test_yaml_block_scalar_blank_lines_and_trailing_spaces_are_exact():
+    content = "script: |+\n    first  \n\n\n    second\n\n\n"
+    assert YAMLCompressor().compress(content).compressed == content

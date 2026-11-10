@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -78,17 +79,21 @@ class LogCompressor:
         self.max_enumerated_values = max_enumerated_values
 
     def compress(
-        self, content: str, source_hint: str = "log", model: str = "gpt-4o"
+        self, content: str, source_hint: str = "log", model: str = "gpt-4o",
+        query_terms: set[str] | None = None,
     ) -> CompressOutput:
         """Compress log content."""
         lines = content.split("\n")
         if len(lines) < 10:
             return self._noop(content, model)
 
+        evidence_terms = distinguishing_query_terms(lines, query_terms or set())
+        # Protect complete rows, including timestamp and field associations.
+        protected = {line for line in lines if query_relevance(line, evidence_terms) > 0}
         # Pass 1: collapse consecutive runs of byte-identical lines.
-        collapsed = list(self._collapse_exact_runs(lines))
+        collapsed = list(self._collapse_exact_runs(lines, protected))
         # Pass 2: collapse recurring structured patterns (variable fields).
-        collapsed = list(self._collapse_patterns(collapsed))
+        collapsed = list(self._collapse_patterns(collapsed, protected))
         compressed = "\n".join(collapsed)
 
         tokens_before = count_tokens(content, model)
@@ -114,9 +119,10 @@ class LogCompressor:
             strategy="log_compressor",
         )
 
-    def _collapse_exact_runs(self, lines: list[str]) -> list[str]:
+    def _collapse_exact_runs(self, lines: list[str], protected: set[str] | None = None) -> list[str]:
         """Collapse consecutive runs of identical lines longer than max_repeats."""
         result: list[str] = []
+        protected = protected or set()
         i = 0
         n = len(lines)
         while i < n:
@@ -124,7 +130,9 @@ class LogCompressor:
             while j < n and lines[j] == lines[i]:
                 j += 1
             run_length = j - i
-            if run_length > self.max_repeats:
+            parsed = self._parse_line(lines[i], i)
+            keep = lines[i] in protected or (parsed is not None and parsed.level in _KEEP_LEVELS)
+            if run_length > self.max_repeats and not keep:
                 result.append(lines[i])
                 result.append(f"... (repeated {run_length} times)")
             else:
@@ -132,7 +140,7 @@ class LogCompressor:
             i = j
         return result
 
-    def _collapse_patterns(self, lines: list[str]) -> list[str]:
+    def _collapse_patterns(self, lines: list[str], protected: set[str] | None = None) -> list[str]:
         """Collapse recurring structured patterns into summary lines.
 
         Each pattern group of size >= min_pattern_count is replaced by a
@@ -145,8 +153,9 @@ class LogCompressor:
         ]
 
         groups: dict[tuple[str, str, str], list[_StructuredLine]] = {}
+        protected = protected or set()
         for sl in parsed:
-            if sl is None or sl.level in _KEEP_LEVELS:
+            if sl is None or sl.level in _KEEP_LEVELS or lines[sl.index] in protected:
                 continue
             groups.setdefault(sl.signature, []).append(sl)
 

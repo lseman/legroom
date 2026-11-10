@@ -71,10 +71,10 @@ class TestMarkdownCompressor:
         result = MarkdownCompressor().compress(content)
         assert "\n\n\n" not in result.compressed
 
-    def test_removes_html_comments(self):
+    def test_preserves_html_comment_evidence(self):
         content = "<!-- This is a comment -->\n# Title\n<!-- Another -->\n\nText."
         result = MarkdownCompressor().compress(content)
-        assert "This is a comment" not in result.compressed
+        assert "<!-- This is a comment -->" in result.compressed
 
     def test_short_content_passes_through(self):
         content = "# Title\n\nShort paragraph."
@@ -159,3 +159,149 @@ class TestMarkdownCompressorBounded:
         result = MarkdownCompressor().compress(paras)
         assert time.monotonic() - start < 10
         assert result.compressed
+
+
+def test_multiple_distinct_fences_never_deduplicate_as_similar_placeholders():
+    first = '```python\nfirst = "important"\n```\n'
+    second = '```python\nsecond = "different"\n```\n'
+    content = "# Examples\n\n" + first + "\n" + second + "\nExplanation."
+    result = MarkdownCompressor().compress(content)
+    assert first in result.compressed
+    assert second in result.compressed
+    assert result.compressed.index(first) < result.compressed.index(second)
+
+
+def test_fenced_whitespace_is_exact_even_in_large_markdown_documents():
+    block = '~~~~python\nvalue = """a\n\n\nb   """\n~~~~\n'
+    for size in (5, 220_000):
+        content = "# Example\n\n" + block + "\n" + "prose " * size
+        result = MarkdownCompressor().compress(content)
+        assert block in result.compressed
+        assert result.tokens_saved >= 0
+
+
+def test_user_text_cannot_collide_with_internal_code_placeholders():
+    marker = "__LEGROOM_CODE_0__"
+    block = '```python\nvalue = "original"\n```\n'
+    content = f"# Marker examples\n\n{marker}\n\n{block}\n\nFinal notes."
+    result = MarkdownCompressor().compress(content)
+    assert marker in result.compressed
+    assert result.compressed.count('value = "original"') == 1
+
+
+def test_unterminated_fenced_source_is_never_normalized_as_prose():
+    content = '# Example\n\n```python\nvalue = """a\n\n\nb   '
+    assert MarkdownCompressor().compress(content).compressed == content
+
+
+def test_default_dedup_keeps_negation_numbers_identifiers_and_case_distinct():
+    paragraphs = [
+        "The deployment policy for replica ALPHA must enable the recovery operation after review.",
+        "The deployment policy for replica ALPHA must not enable the recovery operation after review.",
+        "The deployment policy for replica alpha must enable the recovery operation after review.",
+        "The timeout for archive batch_18 must remain at exactly 17003 milliseconds.",
+        "The timeout for archive batch_19 must remain at exactly 17004 milliseconds.",
+    ]
+    result = MarkdownCompressor().compress("# Policies\n\n" + "\n\n".join(paragraphs))
+    for paragraph in paragraphs:
+        assert paragraph in result.compressed
+
+
+def test_identical_text_in_distinct_sections_and_ordered_steps_remains_scoped():
+    content = (
+        "# Replica ALPHA\n\nKeep this replica read-only.\n\n"
+        "# Replica BETA\n\nKeep this replica read-only.\n\n"
+        "1. Restart the worker.\n2. Restart the worker.\n3. Restart the worker.\n"
+    )
+    result = MarkdownCompressor().compress(content)
+    assert result.compressed.count("Keep this replica read-only.") == 2
+    assert "1. Restart the worker.\n2. Restart the worker.\n3. Restart the worker." in result.compressed
+
+
+def test_mixed_table_rows_keep_values_associations_and_multiplicity():
+    rows = [
+        "| ALPHA | 17003 | enabled |",
+        "| ALPHA | 17003 | enabled |",
+        "| ALPHA | 17004 | disabled |",
+        "| alpha | 17003 | enabled |",
+        "| ALPHA | 17004 | disabled |",
+    ]
+    result = MarkdownCompressor().compress("| Replica | Timeout | Mode |\n|---|---|---|\n" + "\n".join(rows))
+    for row in set(rows):
+        assert result.compressed.count(row) == rows.count(row)
+
+
+def test_root_list_repetition_keeps_explicit_count_but_nested_and_checked_items_survive():
+    repeated = "- Repeatedly collect the full audit evidence and record the resulting measurement."
+    content = "# Work\n\n" + "\n".join([repeated] * 8)
+    result = MarkdownCompressor().compress(content)
+    assert repeated in result.compressed
+    assert "7 duplicate list items" in result.compressed
+    assert result.tokens_saved > 0
+    nested = "# Steps\n\n- Parent A\n  - Child\n- Parent B\n  - Child\n- [ ] Review\n- [ ] Review\n- [ ] Review"
+    result = MarkdownCompressor().compress(nested)
+    assert result.compressed.count("  - Child") == 2
+    assert result.compressed.count("- [ ] Review") == 3
+
+
+def test_comments_indented_source_and_hard_line_breaks_are_preserved():
+    comment = "<!-- Never rotate key K73.\n\n\nHidden diagnostic evidence.   -->"
+    code = '    value = """first\n\n\n    last line   """\n'
+    content = "# Evidence\n\nFirst line  \nSecond line\n\n" + comment + "\n\n" + code
+    result = MarkdownCompressor().compress(content)
+    assert comment in result.compressed
+    assert code in result.compressed
+    assert "First line  \nSecond line" in result.compressed
+
+
+def test_nested_protection_does_not_leave_markers_in_indented_source():
+    code = '    value = "<!-- literal comment inside code -->"\n\n'
+    result = MarkdownCompressor().compress("# Source\n\n" + code + "Notes.")
+    assert code in result.compressed
+    assert "__LEGROOM_CODE_" not in result.compressed
+
+
+def test_nonadjacent_paragraphs_are_not_globally_deduplicated():
+    repeated = "Confirm the archive is healthy before continuing."
+    content = "\n\n".join(["# Process", repeated, "Perform the migration now.", repeated])
+    result = MarkdownCompressor().compress(content)
+    assert result.compressed.count(repeated) == 2
+
+
+def test_approximate_dedup_requires_explicit_opt_in_and_is_labelled_similar():
+    paragraphs = [
+        "The routine archive report describes the complete background workflow and contains record " + str(i)
+        for i in range(3)
+    ]
+    content = "\n\n".join(paragraphs)
+    default = MarkdownCompressor().compress(content)
+    assert all(paragraph in default.compressed for paragraph in paragraphs)
+    approximate = MarkdownCompressor(near_dup_threshold=0.8).compress(content)
+    assert approximate.tokens_saved > 0
+    assert "similar paragraphs omitted" in approximate.compressed
+
+
+def test_placeholder_selection_is_bounded_for_long_existing_marker_prefixes():
+    import time
+
+    content = "# Marker reference\n\n__LEGROOM_CODE_" + "_" * 10_000
+    started = time.monotonic()
+    result = MarkdownCompressor().compress(content)
+    assert result.compressed == content
+    assert time.monotonic() - started < 2
+
+
+def test_versioned_markdown_constraints_survive_the_full_pipeline():
+    import json
+    from pathlib import Path
+
+    from legroom import compress
+    from legroom.analysis.evaluation import EvaluationSuite
+
+    root = Path(__file__).parents[1]
+    fixture = json.loads((root / "benchmarks/fixtures/markdown_constraints.json").read_text())
+    result = compress(fixture["messages"])
+    suite = EvaluationSuite.load(root / "benchmarks/suite-v1.json")
+    declared = next(value for value in suite.fixtures if value.name == "markdown_constraints")
+    assert suite.evaluator.evaluate(declared, result.messages).passed
+    assert result.tokens_saved > 0

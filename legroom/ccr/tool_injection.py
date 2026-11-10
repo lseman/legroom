@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_MARKERS = [
-    re.compile(r"\[(\d+) items? compressed\. hash=([a-f0-9]+)\]"),
-    re.compile(r"<<ccr:([a-f0-9]+)>>"),
-    re.compile(r"Retrieve original: hash=([a-f0-9]+)"),
-]
+from .marker_resolution import parse_markers
 
 
 def create_ccr_tool_definition(provider: str = "openai") -> dict[str, Any]:
@@ -84,7 +79,7 @@ class CCRToolInjector:
     def detected_hashes(self) -> list[str]:
         return list(self._detected_hashes)
 
-    def scan_for_markers(self, messages: list[dict[str, Any]]) -> list[str]:
+    def scan_for_markers(self, messages: list[dict[str, Any]], *, store: Any | None = None) -> list[str]:
         """Scan messages for compression markers and extract hashes."""
         self._detected_hashes = []
         seen: set[str] = set()
@@ -113,22 +108,24 @@ class CCRToolInjector:
                 if isinstance(part, dict) and "text" in part:
                     self._scan_text(part["text"], seen)
 
-        return list(seen)
+        if store is not None:
+            self._detected_hashes = [key for key in self._detected_hashes if store.retrieve(key) is not None]
+        return list(self._detected_hashes)
 
     def _scan_text(self, text: str, seen: set[str]) -> None:
         """Scan text for compression markers."""
-        for pattern in _MARKERS:
-            for match in pattern.finditer(text):
-                hash_key = match.group(1)
-                if hash_key and hash_key not in seen:
-                    seen.add(hash_key)
-                    self._detected_hashes.append(hash_key)
+        if not isinstance(text, str):
+            return
+        for hash_key in parse_markers(text):
+            if hash_key not in seen:
+                seen.add(hash_key)
+                self._detected_hashes.append(hash_key)
 
     def inject_tool_definition(self, tools: list[dict] | None) -> list[dict]:
         """Inject the CCR retrieval tool into the tools array."""
-        if not self.inject_tool or not tools:
+        if not self.inject_tool:
             return tools or []
-
+        tools = list(tools or [])
         tool_def = create_ccr_tool_definition(self.provider)
         existing_names = {
             t.get("function", {}).get("name")
@@ -150,25 +147,11 @@ class CCRToolInjector:
 
         instructions = create_system_instructions(self.detected_hashes)
 
-        for msg in messages:
-            if msg.get("role") == "system":
-                existing = msg.get("content", "")
-                # A system message's content is occasionally a content-block
-                # list or None rather than a plain string; only string content
-                # can be appended to in place, so fall back to replacing the
-                # whole message rather than raising on non-string content.
-                if not isinstance(existing, str):
-                    return [
-                        {"role": "system", "content": instructions},
-                        *messages,
-                    ]
-                msg["content"] = existing.rstrip() + "\n\n" + instructions
-                return messages
-
-        return [
-            {"role": "system", "content": instructions},
-            *messages,
-        ]
+        # Keep caller-owned policy content and provider blocks exact. A
+        # dedicated message also avoids mutating inputs behind phase validation.
+        if any(msg.get("role") == "system" and msg.get("content") == instructions for msg in messages):
+            return messages
+        return [{"role": "system", "content": instructions}, *messages]
 
     def process_request(
         self,
@@ -178,7 +161,7 @@ class CCRToolInjector:
         """Process a request: scan for markers, inject tool + instructions."""
         self.scan_for_markers(messages)
         if self.has_compressed_content:
-            if tools is not None:
+            if self.inject_tool:
                 tools = self.inject_tool_definition(tools)
             messages = self.inject_system_instructions(messages)
         return messages, tools

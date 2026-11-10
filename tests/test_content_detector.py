@@ -87,3 +87,15 @@ class TestMarkdownPrecision:
     def test_code_with_comments_is_code_not_markdown(self):
         content = "def foo():\n    # do the thing\n    return 1\n"
         assert ContentDetector().detect(content) == "code"
+
+
+def test_markdown_headings_outrank_comma_rich_prose_and_fenced_logs():
+    prose = "# Review\n\n" + ("Collect the report, record its source, preserve the evidence.\n\n" * 20)
+    assert ContentDetector().detect(prose) == "markdown"
+    log = "# Logs\n\n```text\n2026-08-21T09:00:00Z INFO checkout order_id=ord_1\n```"
+    assert ContentDetector().detect(log) == "markdown"
+
+
+def test_python_module_comments_do_not_turn_valid_code_into_markdown():
+    source = "# Module notes\nimport os\n\ndef run():\n    return os.name\n"
+    assert ContentDetector().detect(source) == "code"

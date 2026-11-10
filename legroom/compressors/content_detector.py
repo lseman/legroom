@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from typing import ClassVar
@@ -16,7 +17,7 @@ class ContentDetector:
         r"\s+(DEBUG|INFO|WARN|ERROR|FATAL|CRITICAL|TRACE|NOTICE|WARNING)",
         re.MULTILINE,
     )
-    SEARCH_PATTERN = re.compile(r"^\S+:\d+:", re.MULTILINE)
+    SEARCH_PATTERN = re.compile(r"^(?:\S+?|[^\n]*[/\\][^\n]*?|[^\n]*\.\w+?):\d+:", re.MULTILINE)
     CODE_KEYWORDS: ClassVar[set[str]] = {
         "def ", "class ", "import ", "from ", "func ", "struct ", "fn ", "let "
     }
@@ -58,6 +59,19 @@ class ContentDetector:
                 return "json"
             except (json.JSONDecodeError, ValueError):
                 pass
+
+        # Explicit document headings outrank incidental log/search/CSV syntax
+        # in their prose and fenced examples. Python modules may use root-level
+        # comments that look like headings, so verify that ambiguity first.
+        if self.MARKDOWN_HEADINGS.search(stripped):
+            if re.search(r"^\s*(?:async\s+def\s|def\s|class\s|import\s|from\s)", stripped, re.MULTILINE):
+                try:
+                    ast.parse(stripped)
+                except (SyntaxError, ValueError, RecursionError):
+                    pass
+                else:
+                    return "code"
+            return "markdown"
 
         # Check for log format
         if self.LOG_PATTERN.search(stripped):
@@ -148,6 +162,17 @@ class ContentDetector:
         if len(lines) < 2:
             return False
         total = len(lines)
+
+        # Quoted fields can span physical lines or contain delimiters. In that
+        # case, physical separator counts are not evidence of table shape.
+        if '"' in content and not self._looks_like_json_line(lines[0]) and not (
+            "=" in lines[0] or re.match(r"^(?:async\s+def|def|class|return|import|from|const|let|fn|func)\s", lines[0])
+        ):
+            from .csv_compressor import parse_table
+
+            delimiter, header, rows = parse_table(content)
+            if header is not None and rows is not None and len(header) >= (2 if delimiter == "|" else 3):
+                return True
 
         for delim in ("|", "\t", ","):
             candidates = [

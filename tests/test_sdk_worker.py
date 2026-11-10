@@ -437,3 +437,114 @@ def test_worker_validation_errors():
     )
     assert response["ok"] is False
     assert "messages" in response["error"]
+
+
+def test_calibration_quarantine_changes_compression_and_bypasses_old_cached_output():
+    messages = [{"role": "tool", "tool_call_id": "sample", "content": "\n".join(
+        f"Background archive record {i} contains a routine observation for review." for i in range(80)
+    )}]
+    config = {
+        "protect_recent": 0, "ccr_enabled": False, "cross_turn_dedup_enabled": False,
+        "read_lifecycle_enabled": False, "thinking_compact_enabled": False,
+        "calibration": {"min_samples": 1, "window_size": 2, "minimum_success_rate": 0.0},
+    }
+    first, feedback, quarantined, status, reset, retried = run_worker(
+        {"id": "first", "method": "compress", "messages": messages, "config": config},
+        {"id": "feedback", "method": "calibration_record", "quality": 0.0,
+         "phase_reports": [{"name": "Compression", "status": "applied"}]},
+        {"id": "quarantined", "method": "compress", "messages": messages, "config": config},
+        {"id": "status", "method": "calibration_status"},
+        {"id": "reset", "method": "calibration_reset", "phase": "Compression"},
+        {"id": "retried", "method": "compress", "messages": messages, "config": config},
+    )
+    assert all(response["ok"] for response in (first, feedback, quarantined, status, reset, retried))
+    assert first["stats"]["tokens_saved"] > 0
+    assert "compress" in feedback["calibration"]["disabled_phases"]
+    assert quarantined["stats"]["metadata"]["messages"] == messages
+    assert "compression_cache_hit" not in quarantined["stats"]["transforms_applied"]
+    assert "compress" in status["calibration"]["disabled_phases"]
+    assert reset["calibration"]["disabled_phases"] == []
+    assert retried["stats"]["tokens_saved"] > 0
+    assert "compression_cache_hit" not in retried["stats"]["transforms_applied"]
+
+
+def _worker_stale_read_request(method="compress", store_id=None, shadow=False):
+    original = "Original archived evidence: 東京 ledger\n" * 100
+    messages = [
+        {"role": "system", "content": "Exact caller policy."},
+        {"role": "assistant", "tool_calls": [{"id": "old_read", "type": "function", "function": {
+            "name": "Read", "arguments": json.dumps({"file_path": "ledger.py"}),
+        }}]},
+        {"role": "tool", "tool_call_id": "old_read", "content": original},
+        {"role": "assistant", "tool_calls": [{"id": "edit", "type": "function", "function": {
+            "name": "Edit", "arguments": json.dumps({"file_path": "ledger.py"}),
+        }}]},
+        {"role": "user", "content": "Review the edit."},
+    ]
+    request = {"id": "compressed", "method": method, "messages": messages, "config": {
+        "protect_recent": 0, "compress_enabled": False, "cross_turn_dedup_enabled": False,
+        "shadow_mode": shadow,
+    }}
+    if store_id is not None:
+        request["store_id"] = store_id
+    return request, original
+
+
+def test_default_worker_compression_retrieves_exact_original_bytes():
+    request, original = _worker_stale_read_request()
+    first, cached = run_worker(request, {**request, "id": "cached"})
+    assert first["ok"] and cached["ok"]
+    metadata = first["stats"]["metadata"]
+    assert metadata["store_id"] == "_default"
+    assert first["stats"]["tokens_saved"] > 0
+    assert "compression_cache_hit" in cached["stats"]["transforms_applied"]
+    [retrieved] = run_worker({"id": "retrieve", "method": "store_retrieve",
+                              "store_id": metadata["store_id"], "hash": metadata["ccr_hashes"][0]})
+    assert retrieved["ok"] and retrieved["content"].encode() == original.encode()
+
+
+def test_named_store_compression_uses_cache_without_crossing_store_boundaries():
+    first_request, original = _worker_stale_read_request("compress_with_store", "archive_a")
+    other_request = {**first_request, "id": "other", "store_id": "archive_b"}
+    first, cached, other = run_worker(first_request, {**first_request, "id": "cached"}, other_request)
+    assert first["ok"] and cached["ok"] and other["ok"]
+    assert "compression_cache_hit" in cached["stats"]["transforms_applied"]
+    assert "compression_cache_hit" not in other["stats"]["transforms_applied"]
+    for response in (first, other):
+        metadata = response["stats"]["metadata"]
+        [retrieved] = run_worker({"id": "retrieve", "method": "store_retrieve",
+                                  "store_id": metadata["store_id"], "hash": metadata["ccr_hashes"][0]})
+        assert retrieved["content"] == original
+
+
+def test_evicted_retrieval_refs_invalidate_worker_compression_cache():
+    from legroom.ccr.compression_store import CompressionStore
+
+    state = sdk_worker._ensure_state()
+    state.stores["_default"] = CompressionStore(max_entries=1)
+    request, original = _worker_stale_read_request()
+    [first] = run_worker(request)
+    first_hash = first["stats"]["metadata"]["ccr_hashes"][0]
+    state.stores["_default"].store("unrelated content", "")
+    assert state.stores["_default"].retrieve(first_hash) is None
+    [retried] = run_worker({**request, "id": "retried"})
+    assert retried["ok"]
+    assert "compression_cache_hit" not in retried["stats"]["transforms_applied"]
+    new_hash = retried["stats"]["metadata"]["ccr_hashes"][0]
+    assert state.stores["_default"].retrieve(new_hash) == original
+
+
+def test_shadow_evaluation_does_not_evict_live_retrieval_evidence():
+    from legroom.ccr.compression_store import CompressionStore
+
+    state = sdk_worker._ensure_state()
+    state.stores["live"] = store = CompressionStore(max_entries=1)
+    key = store.store("live original", "")
+    request, _ = _worker_stale_read_request("compress_with_store", "live", shadow=True)
+    [response] = run_worker(request)
+    assert response["ok"]
+    assert response["stats"]["metadata"]["messages"] == request["messages"]
+    assert response["stats"]["metadata"]["shadow_mode"] is True
+    assert "ccr_hashes" not in response["stats"]["metadata"]
+    assert store.retrieve(key) == "live original"
+    assert state.cache.size == 0

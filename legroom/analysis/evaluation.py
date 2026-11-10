@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import statistics
 import time
 import tracemalloc
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..runtime.compress import compress
 from ..runtime.config import CompressConfig
+from .provenance import callable_metadata, evaluation_provenance
 from .tokenizer import count_tokens_messages
 
 Messages = list[dict[str, Any]]
@@ -87,6 +92,53 @@ class DeclaredCheck:
     name: str
     path: tuple[str | int, ...]
     expected: Any
+    match: Literal["exact", "contains", "python_ast", "json_records", "table_cells", "diff_bytes"] = "exact"
+
+    def __post_init__(self) -> None:
+        if self.match not in {"exact", "contains", "python_ast", "json_records", "table_cells", "diff_bytes"}:
+            raise ValueError("unsupported fixture check match")
+        if self.match != "exact" and (not isinstance(self.expected, str) or not self.expected):
+            raise ValueError(f"{self.match} checks require a non-empty expected string")
+
+
+def _same_json_values(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Decimal) and left.is_zero() and right.is_zero():
+        return left.is_signed() == right.is_signed()
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json_values(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json_values(a, b) for a, b in zip(left, right, strict=True))
+    return bool(left == right)
+
+
+def _roundtrip_matches(kind: str, actual: str, expected: str) -> bool:
+    from ..compressors.csv_compressor import expand_table, parse_table
+    from ..compressors.git_diff_compressor import expand_diff
+    from ..compressors.smart_crusher import expand_records
+
+    if kind == "diff_bytes":
+        return expand_diff(actual) == expected
+    if kind == "table_cells":
+        _, header, rows = parse_table(expected)
+        _, actual_header, actual_rows = parse_table(expand_table(actual))
+        return header is not None and rows is not None and header == actual_header and rows == actual_rows
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"nonstandard JSON constant: {value}")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON object key")
+            result[key] = value
+        return result
+
+    decoded = json.loads(expand_records(actual), parse_float=Decimal, parse_constant=reject_constant, object_pairs_hook=unique_object)
+    source = json.loads(expected, parse_float=Decimal, parse_constant=reject_constant, object_pairs_hook=unique_object)
+    return isinstance(decoded, list) and isinstance(source, list) and _same_json_values(decoded, source)
 
 
 class DeclaredChecksEvaluator:
@@ -100,12 +152,29 @@ class DeclaredChecksEvaluator:
         results: list[dict[str, Any]] = []
         for check in fixture.declared_checks:
             found, actual = _resolve_path(output, check.path)
-            matched = found and actual == check.expected
+            if check.match in {"json_records", "table_cells", "diff_bytes"}:
+                matched = False
+                if found and isinstance(actual, str):
+                    with suppress(ValueError, TypeError, RecursionError):
+                        matched = _roundtrip_matches(check.match, actual, check.expected)
+            elif check.match == "python_ast":
+                matched = False
+                if found and isinstance(actual, str):
+                    with suppress(SyntaxError, ValueError, RecursionError):
+                        matched = ast.dump(ast.parse(actual, type_comments=True)) == ast.dump(
+                            ast.parse(check.expected, type_comments=True)
+                        )
+            else:
+                matched = found and (
+                    actual == check.expected if check.match == "exact"
+                    else isinstance(actual, str) and check.expected in actual
+                )
             results.append(
                 {
                     "name": check.name,
                     "path": list(check.path),
                     "matched": matched,
+                    "match": check.match,
                     "actual": actual if found else None,
                     "expected": check.expected,
                 }
@@ -177,6 +246,8 @@ class EvaluationPoint:
     task_passed: bool
     quality_evidence: EvidenceKind
     task_details: dict[str, Any]
+    token_budget: int | None = None
+    budget_met: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +259,7 @@ class StrategySummary:
     latency_ms_p50: float
     peak_memory_bytes: int
     pareto_optimal: bool
+    budget_met_fraction: float | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +268,7 @@ class EvaluationReport:
     suite: str
     model: str
     points: tuple[EvaluationPoint, ...]
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def strategies(self) -> tuple[StrategySummary, ...]:
@@ -211,6 +284,8 @@ class EvaluationReport:
                 latency_ms_p50=statistics.median(p.latency_ms_p50 for p in points),
                 peak_memory_bytes=max(p.peak_memory_bytes for p in points),
                 pareto_optimal=False,
+                budget_met_fraction=(statistics.fmean(p.budget_met is True for p in points)
+                                     if all(p.budget_met is not None for p in points) else None),
             )
             for name, points in grouped.items()
         ]
@@ -220,9 +295,16 @@ class EvaluationReport:
                 other.strategy != candidate.strategy
                 and other.mean_compression_ratio >= candidate.mean_compression_ratio
                 and other.mean_quality_score >= candidate.mean_quality_score
+                and (candidate.budget_met_fraction is None or (
+                    other.budget_met_fraction is not None
+                    and other.budget_met_fraction >= candidate.budget_met_fraction
+                ))
                 and (
                     other.mean_compression_ratio > candidate.mean_compression_ratio
                     or other.mean_quality_score > candidate.mean_quality_score
+                    or (candidate.budget_met_fraction is not None
+                        and other.budget_met_fraction is not None
+                        and other.budget_met_fraction > candidate.budget_met_fraction)
                 )
                 for other in raw
             )
@@ -236,6 +318,7 @@ class EvaluationReport:
             "schema_version": self.schema_version,
             "suite": self.suite,
             "model": self.model,
+            "metadata": self.metadata,
             "points": [asdict(point) for point in self.points],
             "quality_token_frontier": [asdict(summary) for summary in self.strategies],
         }
@@ -264,12 +347,17 @@ def _head_tail(messages: Messages, model: str, chars: int = 800) -> Messages:
     return output
 
 
-def _legroom(messages: Messages, model: str) -> Messages:
-    return compress(
-        messages,
-        model=model,
-        config=CompressConfig(protect_recent=2, ccr_enabled=False),
-    ).messages
+class _LegroomStrategy:
+    def __init__(self, overrides: dict[str, Any]) -> None:
+        self._overrides = overrides
+
+    def _legroom_config_provider(self) -> CompressConfig:
+        values: dict[str, Any] = {"protect_recent": 2, "ccr_enabled": False}
+        values.update(self._overrides)
+        return CompressConfig(**values)
+
+    def __call__(self, messages: Messages, model: str) -> Messages:
+        return compress(messages, model=model, config=self._legroom_config_provider()).messages
 
 
 def legroom_strategy(**config_overrides: Any) -> Strategy:
@@ -277,21 +365,14 @@ def legroom_strategy(**config_overrides: Any) -> Strategy:
     unknown = sorted(set(config_overrides) - set(CompressConfig.__dataclass_fields__))
     if unknown:
         raise ValueError(f"unknown CompressConfig fields: {', '.join(unknown)}")
-
-    def run(messages: Messages, model: str) -> Messages:
-        values: dict[str, Any] = {"protect_recent": 2, "ccr_enabled": False}
-        values.update(config_overrides)
-        config = CompressConfig(**values)
-        return compress(messages, model=model, config=config).messages
-
-    return run
+    return _LegroomStrategy(config_overrides)
 
 
 STRATEGIES: dict[str, Strategy] = {
     "identity": _identity,
     "recent_window": _recent_window,
     "head_tail": _head_tail,
-    "legroom": _legroom,
+    "legroom": legroom_strategy(),
 }
 
 
@@ -310,19 +391,30 @@ def _resolve_path(document: Any, path: tuple[str | int, ...]) -> tuple[bool, Any
     return True, current
 
 
-def _load_declared_checks(definition: Mapping[str, Any]) -> tuple[DeclaredCheck, ...]:
+def _load_declared_checks(definition: Mapping[str, Any], messages: Messages) -> tuple[DeclaredCheck, ...]:
     checks: list[DeclaredCheck] = []
     for index, raw in enumerate(definition.get("checks", ())):
         if not isinstance(raw, dict):
             raise TypeError("fixture checks must be objects")
         path = raw.get("path")
-        if not isinstance(path, list) or not all(isinstance(item, (str, int)) for item in path):
+        if not isinstance(path, list) or not all(type(item) in {str, int} for item in path):
             raise ValueError("fixture check path must be a list of strings or integers")
-        if "expected" not in raw:
-            raise ValueError("fixture check requires an expected value")
+        if ("expected" in raw) == ("expected_from" in raw):
+            raise ValueError("fixture check requires exactly one of expected or expected_from")
+        if "expected_from" in raw:
+            source_path = raw["expected_from"]
+            if not isinstance(source_path, list) or not all(type(item) in {str, int} for item in source_path):
+                raise ValueError("expected_from must be a path of strings or integers")
+            found, expected = _resolve_path(messages, tuple(source_path))
+            if not found:
+                raise ValueError("expected_from path does not exist in original messages")
+            expected = deepcopy(expected)
+        else:
+            expected = raw["expected"]
         checks.append(
             DeclaredCheck(
-                str(raw.get("name", f"check_{index}")), tuple(path), raw["expected"]
+                str(raw.get("name", f"check_{index}")), tuple(path), expected,
+                raw.get("match", "exact"),
             )
         )
     return tuple(checks)
@@ -355,13 +447,25 @@ def _serialized(messages: Messages) -> str:
 def _invariant_score(original: Messages, output: Messages) -> float:
     """Score structural fields and the current turn, which must remain exact."""
     checks: list[bool] = []
+    # Match all structural fields on the SAME message, consuming each output
+    # once. Independent key searches falsely accept swapped tool-call IDs and
+    # duplicate messages that replace missing ones.
+    remaining = list(output)
     for message in original:
-        for key, value in message.items():
-            if key != "content":
-                checks.append(any(candidate.get(key) == value for candidate in output))
+        fields = {key: value for key, value in message.items() if key != "content"}
+        match = next((
+            index for index, candidate in enumerate(remaining)
+            if all(key in candidate and candidate[key] == value for key, value in fields.items())
+        ), None)
+        checks.append(match is not None)
+        if match is not None:
+            remaining.pop(match)
+        if message.get("role") in {"system", "developer"}:
+            checks.append(message in output)
     if original:
         checks.append(original[-1] in output)
     return sum(checks) / len(checks) if checks else 1.0
+
 
 
 class EvaluationSuite:
@@ -400,7 +504,7 @@ class EvaluationSuite:
                     document["description"],
                     document["messages"],
                     tuple(definition.get("expected_terms", ())),
-                    _load_declared_checks(definition),
+                    _load_declared_checks(definition, document["messages"]),
                     dict(task),
                 )
             )
@@ -425,6 +529,15 @@ class EvaluationSuite:
             raise ValueError(f"unknown evaluation strategies: {', '.join(unknown)}")
         if not selected:
             raise ValueError("at least one evaluation strategy is required")
+        metadata = evaluation_provenance(self.fixtures, repeat=repeat)
+        metadata['strategy_definitions'] = {
+            name: callable_metadata(self.strategies[name]) for name in selected
+        }
+        evaluator_type = type(self.evaluator)
+        metadata['evaluator'] = {
+            'implementation': f'{evaluator_type.__module__}.{evaluator_type.__qualname__}',
+            'configuration_recorded': False,
+        }
         points: list[EvaluationPoint] = []
         for fixture in self.fixtures:
             before = count_tokens_messages(fixture.messages, model)
@@ -434,13 +547,18 @@ class EvaluationSuite:
                 peaks: list[int] = []
                 output = fixture.messages
                 for _ in range(repeat):
+                    # Strategy isolation is outside the timing/memory window:
+                    # mutating baselines must not alter later trials or truth.
+                    source = deepcopy(fixture.messages)
                     tracemalloc.start()
-                    started = time.perf_counter()
-                    output = strategy(fixture.messages, model)
-                    latencies.append((time.perf_counter() - started) * 1000)
-                    _, peak = tracemalloc.get_traced_memory()
-                    tracemalloc.stop()
-                    peaks.append(peak)
+                    try:
+                        started = time.perf_counter()
+                        output = strategy(source, model)
+                        latencies.append((time.perf_counter() - started) * 1000)
+                        _, peak = tracemalloc.get_traced_memory()
+                        peaks.append(peak)
+                    finally:
+                        tracemalloc.stop()
                 after = count_tokens_messages(output, model)
                 task = self.evaluator.evaluate(fixture, output)
                 ordered = sorted(latencies)
@@ -462,7 +580,7 @@ class EvaluationSuite:
                         task.details,
                     )
                 )
-        return EvaluationReport(2, self.name, model, tuple(points))
+        return EvaluationReport(2, self.name, model, tuple(points), metadata)
 
 
 def format_markdown(report: EvaluationReport) -> str:
@@ -494,4 +612,17 @@ def format_markdown(report: EvaluationReport) -> str:
             f"{summary.mean_quality_score:.0%} | {summary.mean_invariant_score:.0%} | "
             f"{'yes' if summary.pareto_optimal else 'no'} |"
         )
+    if any(point.token_budget is not None for point in report.points):
+        lines.extend([
+            "", "## Token-budget adherence", "",
+            "| Fixture | Strategy | Target | Actual | Met | Overflow |",
+            "|---|---|---:|---:|:---:|---:|",
+        ])
+        for point in report.points:
+            if point.token_budget is not None:
+                lines.append(
+                    f"| {point.fixture} | {point.strategy} | {point.token_budget} | "
+                    f"{point.tokens_after} | {'yes' if point.budget_met else 'no'} | "
+                    f"{max(0, point.tokens_after - point.token_budget)} |"
+                )
     return "\n".join(lines)

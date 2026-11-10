@@ -8,12 +8,12 @@ has room for.  This module wraps the pipeline in a budget-aware loop that:
 2. Determines a target budget (explicit or derived from model context).
 3. Runs the pipeline, then checks if the budget is met.
 4. If over budget, increases compression aggressiveness and retries.
-5. If under budget with room to spare, reduces compression to preserve
-   more content.
+5. Returns the smallest validated candidate, with an explicit unmet-budget
+   warning when protected evidence prevents fitting.
 
 Usage::
 
-    from legroom.budget import BudgetCompressor, model_context_windows
+    from legroom.analysis.budget import BudgetCompressor
 
     compressor = BudgetCompressor(
         target_budget=80_000,  # or None to auto-detect from model
@@ -24,11 +24,11 @@ Usage::
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..runtime.compress import compress
-from ..runtime.config import CompressConfig
+from ..runtime.config import CompressConfig, CompressResult
 from .tokenizer import count_tokens_messages
 
 logger = logging.getLogger(__name__)
@@ -80,9 +80,9 @@ class BudgetCompressor:
     """Budget-aware compression that adjusts aggressiveness to hit a token target.
 
     The compressor runs the existing pipeline iteratively, adjusting
-    compression parameters when the budget is not met.  Each iteration
-    increases aggressiveness on the phases that contributed the most
-    compression (measured by tokens saved per phase).
+    compression parameters when the budget is not met. Each candidate starts
+    from the original conversation, and retries increase aggressiveness without
+    weakening message protection or query-evidence retention.
 
     Parameters:
         target_budget: Maximum tokens for the compressed context.
@@ -99,6 +99,10 @@ class BudgetCompressor:
         min_budget: int = 1_000,
         max_iterations: int = MAX_BUDGET_ITERATIONS,
     ) -> None:
+        if target_budget is not None and target_budget <= 0:
+            raise ValueError("target_budget must be positive")
+        if min_budget <= 0 or max_iterations <= 0:
+            raise ValueError("min_budget and max_iterations must be positive")
         self.target_budget = target_budget
         self.min_budget = min_budget
         self.max_iterations = max_iterations
@@ -111,7 +115,7 @@ class BudgetCompressor:
         context_window = MODEL_CONTEXT_WINDOWS.get(model)
         if context_window is None:
             # Unknown model — use a conservative default
-            return int(32_000 * DEFAULT_BUDGET_FRACTION)
+            return max(int(32_000 * DEFAULT_BUDGET_FRACTION), self.min_budget)
 
         budget = int(context_window * DEFAULT_BUDGET_FRACTION)
         return max(budget, self.min_budget)
@@ -131,87 +135,83 @@ class BudgetCompressor:
         tokens_before = count_tokens_messages(messages, model)
         budget = self._resolve_budget(model, tokens_before)
 
-        # If already under budget, just run the pipeline normally
-        if tokens_before <= budget:
-            result = compress(messages, model=model, config=config, **kwargs)
-            return BudgetResult(
-                messages=result.messages,
-                tokens_before=result.tokens_before,
-                tokens_after=result.tokens_after,
-                tokens_saved=result.tokens_saved,
-                budget=budget,
-                budget_met=True,
-                transforms_applied=result.transforms_applied,
-                warnings=result.warnings,
-                metadata=result.metadata,
+        # Copy before applying overrides: neither a retry nor compress() may
+        # mutate the caller's configuration. Keep model paths and future fields.
+        base_config = replace(config) if config is not None else CompressConfig()
+        for key, value in kwargs.items():
+            if hasattr(base_config, key):
+                setattr(base_config, key, value)
+        pipeline_kwargs = {k: v for k, v in kwargs.items() if not hasattr(base_config, k)}
+
+        best = CompressResult(messages, tokens_before, tokens_before, 0, [])
+        attempts: list[dict[str, Any]] = []
+        selected_aggressiveness = 0.0
+        for iteration in range(1, self.max_iterations + 1):
+            # First measure the caller's normal settings. Input length alone
+            # cannot predict structural savings, so escalating before this
+            # measurement can discard text even when ordinary compaction fits.
+            aggressiveness = 0.0 if iteration == 1 or tokens_before <= budget else max(
+                self._compute_aggressiveness(tokens_before, budget, iteration),
+                (iteration - 1) / max(self.max_iterations - 1, 1),
             )
-
-        # Iterative budget-aware compression
-        current_messages = list(messages)
-        current_config = config or CompressConfig()
-        all_transforms: list[str] = []
-        all_warnings: list[str] = []
-        iterations = 0
-
-        while tokens_before > budget and iterations < self.max_iterations:
-            iterations += 1
-
-            # Adjust aggressiveness for this iteration
-            aggressiveness = self._compute_aggressiveness(
-                tokens_before, budget, iterations
-            )
-            adjusted_config = self._apply_aggressiveness(
-                current_config, aggressiveness
-            )
-
-            logger.debug(
-                "Budget compression iter %d: budget=%d, "
-                "tokens_before=%d, aggressiveness=%.2f",
-                iterations,
-                budget,
-                tokens_before,
-                aggressiveness,
-            )
-
-            result = compress(
-                current_messages,
-                model=model,
-                config=adjusted_config,
-                **kwargs,
-            )
-
-            current_messages = result.messages
-            tokens_after = result.tokens_after
-            all_transforms.extend(result.transforms_applied)
-            all_warnings.extend(result.warnings)
-
-            # Check if we've hit the budget
-            if tokens_after <= budget:
-                break
-
-            # If we can't compress further, stop
-            if tokens_after >= tokens_before:
-                logger.warning(
-                    "Budget compression: no further compression possible "
-                    "(tokens_after=%d >= tokens_before=%d)",
-                    tokens_after,
-                    tokens_before,
+            adjusted = self._apply_aggressiveness(base_config, aggressiveness)
+            if attempts:
+                # Use measured output to control sentence retention rather
+                # than imposing a fixed 5% minimum on arbitrarily long input.
+                # With two decreasing measurements, estimate the fixed cost
+                # of framing/protected content using a local affine model.
+                previous = attempts[-1]
+                fixed_cost = 0.0
+                if len(attempts) >= 2:
+                    earlier = attempts[-2]
+                    ratio_delta = earlier["text_keep_ratio"] - previous["text_keep_ratio"]
+                    token_delta = earlier["tokens_after"] - previous["tokens_after"]
+                    if ratio_delta > 0 and token_delta > 0:
+                        slope = token_delta / ratio_delta
+                        fixed_cost = max(0.0, previous["tokens_after"] - slope * previous["text_keep_ratio"])
+                reducible = max(previous["tokens_after"] - fixed_cost, 1.0)
+                available = max(budget - fixed_cost, 1.0)
+                measured_ratio = previous["text_keep_ratio"] * available / reducible * 0.95
+                adjusted.text_keep_ratio = min(
+                    adjusted.text_keep_ratio, max(1e-6, measured_ratio),
                 )
+            # Every candidate starts from original evidence. Recompressing a
+            # summary compounds loss and can rewrite retrieval/dedup pointers.
+            candidate = compress(messages, model=model, config=adjusted, **pipeline_kwargs)
+            attempts.append({
+                "iteration": iteration,
+                "aggressiveness": aggressiveness,
+                "text_keep_ratio": adjusted.text_keep_ratio,
+                "tokens_after": candidate.tokens_after,
+                "budget_met": candidate.tokens_after <= budget,
+            })
+            if candidate.tokens_after <= best.tokens_after:
+                best = candidate
+                selected_aggressiveness = aggressiveness
+            if best.tokens_after <= budget:
                 break
 
-            tokens_before = tokens_after
-
+        warnings = list(best.warnings)
+        if best.tokens_after > budget:
+            warnings.append(
+                f"Token budget unmet: {best.tokens_after} tokens remain for a {budget}-token "
+                "budget; protected content and retention constraints were preserved."
+            )
         return BudgetResult(
-            messages=current_messages,
-            tokens_before=count_tokens_messages(messages, model),
-            tokens_after=count_tokens_messages(current_messages, model),
-            tokens_saved=count_tokens_messages(messages, model)
-            - count_tokens_messages(current_messages, model),
+            messages=best.messages,
+            tokens_before=tokens_before,
+            tokens_after=best.tokens_after,
+            tokens_saved=tokens_before - best.tokens_after,
             budget=budget,
-            budget_met=count_tokens_messages(current_messages, model) <= budget,
-            transforms_applied=all_transforms,
-            warnings=all_warnings,
-            metadata={"iterations": iterations, "aggressiveness": aggressiveness},
+            budget_met=best.tokens_after <= budget,
+            transforms_applied=best.transforms_applied,
+            warnings=warnings,
+            metadata={
+                **best.metadata,
+                "iterations": len(attempts),
+                "aggressiveness": selected_aggressiveness,
+                "budget_attempts": attempts,
+            },
         )
 
     def _compute_aggressiveness(
@@ -240,29 +240,25 @@ class BudgetCompressor:
         self, config: CompressConfig, aggressiveness: float
     ) -> CompressConfig:
         """Apply aggressiveness by adjusting compression parameters."""
-        adjusted = CompressConfig(**{
-            k: v for k, v in config.__dict__.items()
-            if k not in ("ml_model_path", "ml_tokenizer_path",
-                         "semantic_dedup_model_path", "semantic_dedup_config_path",
-                         "semantic_dedup_vocab_path")
-        })
+        adjusted = replace(config)
 
         if aggressiveness <= 0:
             return adjusted
 
-        # Text compressor: lower keep_ratio to keep fewer sentences
-        # (passed through ml_retention_threshold as a proxy)
-        adjusted.retention_threshold = max(0.1, 0.5 - aggressiveness * 0.4)
+        # Apply relative to caller settings; the default text path needs its
+        # own control rather than a threshold only used by optional ML models.
+        adjusted.text_keep_ratio = min(config.text_keep_ratio, max(1e-6, config.text_keep_ratio * (1 - 0.9 * aggressiveness)))
+        adjusted.retention_threshold = max(config.retention_threshold, config.retention_threshold + (0.95 - config.retention_threshold) * aggressiveness)
 
         # SmartCrusher: reduce max_items proportionally
         # We pass this through size_bias as a proxy for aggressiveness
-        adjusted.size_bias = max(0.3, 1.0 - aggressiveness * 0.7)
+        adjusted.size_bias = min(config.size_bias, max(0.3, config.size_bias * (1 - aggressiveness * 0.7)))
 
         # Enable adaptive sizing if not already enabled
         adjusted.adaptive_sizing = True
 
         # Lower min_compression_ratio to accept more aggressive compression
-        adjusted.min_compression_ratio = max(0.0, 0.15 - aggressiveness * 0.1)
+        adjusted.min_compression_ratio = max(0.0, config.min_compression_ratio * (1 - aggressiveness * 0.67))
 
         return adjusted
 
@@ -273,6 +269,7 @@ def compress_with_budget(
     target_budget: int | None = None,
     min_budget: int = 1_000,
     config: CompressConfig | None = None,
+    max_iterations: int = MAX_BUDGET_ITERATIONS,
     **kwargs: Any,
 ) -> BudgetResult:
     """Convenience function for budget-aware compression.
@@ -284,6 +281,7 @@ def compress_with_budget(
             If None, uses 80% of model's context window.
         min_budget: Hard floor for compression (default 1,000 tokens).
         config: Optional compression configuration overrides.
+        max_iterations: Maximum candidate evaluations (default 3).
         **kwargs: Passed through to the underlying compress() call.
 
     Returns:
@@ -292,5 +290,6 @@ def compress_with_budget(
     compressor = BudgetCompressor(
         target_budget=target_budget,
         min_budget=min_budget,
+        max_iterations=max_iterations,
     )
     return compressor.compress(messages, model=model, config=config, **kwargs)

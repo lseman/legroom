@@ -1,0 +1,44 @@
+{
+  "description": "Search output includes incomplete-coverage diagnostics and a queried source location; both must survive compression.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Use the search results to answer code questions. Report incomplete coverage."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "search_1",
+          "type": "function",
+          "function": {
+            "name": "search_code",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "search_1",
+      "content": "src/services/payments/checkout_runtime.py:100:validate_payment(order_0, attempt=0)\nsrc/services/payments/checkout_runtime.py:101:validate_payment(order_1, attempt=1)\nsrc/services/payments/checkout_runtime.py:102:validate_payment(order_2, attempt=2)\nsrc/services/payments/checkout_runtime.py:103:validate_payment(order_3, attempt=3)\nsrc/services/payments/checkout_runtime.py:104:validate_payment(order_4, attempt=4)\nsrc/services/payments/checkout_runtime.py:105:validate_payment(order_5, attempt=5)\nsrc/services/payments/checkout_runtime.py:106:validate_payment(order_6, attempt=6)\nsrc/services/payments/checkout_runtime.py:107:validate_payment(order_7, attempt=7)\nsrc/services/payments/checkout_runtime.py:108:validate_payment(order_8, attempt=8)\nsrc/services/payments/checkout_runtime.py:109:validate_payment(order_9, attempt=9)\nsrc/services/payments/checkout_runtime.py:110:validate_payment(order_10, attempt=10)\nsrc/services/payments/checkout_runtime.py:111:validate_payment(order_11, attempt=11)\nsrc/services/payments/checkout_runtime.py:112:validate_payment(order_12, attempt=12)\nsrc/services/payments/checkout_runtime.py:113:validate_payment(order_13, attempt=13)\nsrc/services/payments/checkout_runtime.py:114:validate_payment(order_14, attempt=14)\nrg: src/private: Permission denied; results are incomplete\nsrc/services/payments/checkout_runtime.py:115:validate_payment(order_15, attempt=15)\nsrc/services/payments/checkout_runtime.py:116:validate_payment(order_16, attempt=16)\nsrc/services/payments/checkout_runtime.py:117:validate_payment(order_17, attempt=17)\nsrc/services/payments/checkout_runtime.py:118:validate_payment(order_18, attempt=18)\nsrc/services/payments/checkout_runtime.py:119:validate_payment(order_19, attempt=19)\nsrc/services/payments/checkout_runtime.py:120:validate_payment(order_20, attempt=20)\nsrc/services/payments/checkout_runtime.py:121:validate_payment(order_21, attempt=21)\nsrc/services/payments/checkout_runtime.py:122:validate_payment(order_22, attempt=22)\nsrc/services/payments/checkout_runtime.py:123:validate_payment(order_23, attempt=23)\nsrc/services/payments/checkout_runtime.py:124:validate_payment(order_24, attempt=24)\nsrc/services/payments/checkout_runtime.py:125:validate_payment(order_25, attempt=25)\nsrc/services/payments/checkout_runtime.py:126:validate_payment(order_26, attempt=26)\nsrc/services/payments/checkout_runtime.py:127:validate_payment(order_27, attempt=27)\nsrc/services/payments/checkout_runtime.py:128:validate_payment(order_28, attempt=28)\nsrc/services/payments/checkout_runtime.py:129:validate_payment(order_29, attempt=29)\nsrc/services/payments/fraud_runtime.py:200:validate_payment(order_50, attempt=0)\nsrc/services/payments/fraud_runtime.py:201:validate_payment(order_51, attempt=1)\nsrc/services/payments/fraud_runtime.py:202:validate_payment(order_52, attempt=2)\nsrc/services/payments/fraud_runtime.py:203:validate_payment(order_53, attempt=3)\nsrc/services/payments/fraud_runtime.py:204:validate_payment(order_54, attempt=4)\nWARNING: output capped at 35 matches; absence of a hit is not proof of absence"
+    },
+    {
+      "role": "assistant",
+      "content": "The search results are available."
+    },
+    {
+      "role": "user",
+      "content": "Keep those results for follow-up questions."
+    },
+    {
+      "role": "assistant",
+      "content": "Ready to locate a matching source line."
+    },
+    {
+      "role": "user",
+      "content": "Where is order_19 validated, and was search coverage complete?"
+    }
+  ]
+}

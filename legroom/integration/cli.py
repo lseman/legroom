@@ -17,10 +17,14 @@ def compress_stdin(
     protect_recent: int = 0,
     no_optimize: bool = False,
     no_ccr: bool = False,
+    target_budget: int | None = None,
+    min_budget: int = 1,
+    max_iterations: int = 3,
 ) -> None:
     """Compress messages from stdin (or file) and output result."""
+    from ..analysis.budget import BudgetResult, compress_with_budget
     from ..runtime.compress import compress
-    from ..runtime.config import CompressConfig
+    from ..runtime.config import CompressConfig, CompressResult
 
     input_text = sys.stdin.read() if input_file == "-" else Path(input_file).read_text()
     try:
@@ -29,13 +33,35 @@ def compress_stdin(
         print(f"Error: Invalid JSON input: {e}", file=sys.stderr)
         sys.exit(1)
 
+    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+        print("Error: Input must be a JSON array of message objects", file=sys.stderr)
+        sys.exit(1)
+
     config = CompressConfig(
         optimize=not no_optimize,
         ccr_enabled=not no_ccr,
         protect_recent=protect_recent,
     )
 
-    result = compress(messages, model=model, config=config)
+    result: CompressResult | BudgetResult
+    budget_metadata = None
+    if target_budget is None:
+        result = compress(messages, model=model, config=config)
+    else:
+        try:
+            budget_result = compress_with_budget(
+                messages, model=model, config=config, target_budget=target_budget,
+                min_budget=min_budget, max_iterations=max_iterations,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        result = budget_result
+        budget_metadata = {
+            "budget": budget_result.budget,
+            "budget_met": budget_result.budget_met,
+            "metadata": budget_result.metadata,
+        }
 
     output = {
         "messages": result.messages,
@@ -46,11 +72,76 @@ def compress_stdin(
         "warnings": result.warnings,
     }
 
+    if budget_metadata is not None:
+        output.update(budget_metadata)
     output_text = json.dumps(output, indent=2) + "\n"
     if output_file == "-":
         sys.stdout.write(output_text)
     else:
         Path(output_file).write_text(output_text)
+
+
+def expand_stdin(
+    input_file: str = "-", output_file: str = "-", format: str = "auto",
+    message_index: int | None = None, max_output_chars: int = 16 * 1024 * 1024,
+    max_rows: int = 100_000, max_segments: int = 100_000, max_records: int = 100_000,
+) -> None:
+    """Expand one reversible payload, preserving diff line endings exactly."""
+    from ..compressors.csv_compressor import expand_table
+    from ..compressors.git_diff_compressor import expand_diff
+    from ..compressors.smart_crusher import expand_records
+
+    try:
+        if format not in {"auto", "diff", "table", "records"}:
+            raise ValueError("format must be auto, diff, table, or records")
+        if min(max_output_chars, max_rows, max_segments, max_records) <= 0:
+            raise ValueError("expansion limits must be positive")
+        if input_file == "-":
+            input_buffer = getattr(sys.stdin, "buffer", None)
+            content = input_buffer.read().decode("utf-8") if input_buffer is not None else sys.stdin.read()
+        else:
+            content = Path(input_file).read_bytes().decode("utf-8")
+        if message_index is not None:
+            document = json.loads(content)
+            messages = document.get("messages") if isinstance(document, dict) else document
+            if not isinstance(messages, list) or not 0 <= message_index < len(messages):
+                raise ValueError("message index must select an existing message")
+            message = messages[message_index]
+            if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+                raise ValueError("selected message must have string content")
+            content = message["content"]
+        try:
+            document = json.loads(content)
+        except ValueError:
+            document = None
+        is_diff = isinstance(document, dict) and "_legroom_diff" in document
+        is_table = isinstance(document, dict) and "_legroom_table" in document
+        if is_diff and is_table:
+            raise ValueError("payload contains conflicting codec tags")
+        is_records = isinstance(document, list) and any(
+            isinstance(item, dict) and "_legroom_records" in item for item in document
+        )
+        detected = "diff" if is_diff else "table" if is_table else "records" if is_records else None
+        if detected is not None and format not in {"auto", detected}:
+            raise ValueError("payload does not match the requested format")
+        if is_diff:
+            content = expand_diff(content, max_output_chars=max_output_chars, max_segments=max_segments)
+        elif is_table:
+            content = expand_table(content, max_output_chars=max_output_chars, max_rows=max_rows)
+        elif is_records:
+            content = expand_records(content, max_output_chars=max_output_chars, max_records=max_records)
+        encoded = content.encode("utf-8")
+        if output_file == "-":
+            output_buffer = getattr(sys.stdout, "buffer", None)
+            if output_buffer is not None:
+                output_buffer.write(encoded)
+            else:
+                sys.stdout.write(content)
+        else:
+            Path(output_file).write_bytes(encoded)
+    except (OSError, UnicodeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def run_proxy(
@@ -68,6 +159,11 @@ def run_proxy(
     uncached_input_price: float = 0.0,
     cache_write_price: float = 0.0,
     cache_read_price: float = 0.0,
+    target_budget: int | None = None,
+    budget_max_iterations: int = 3,
+    budget_policy: str = "forward",
+    max_compression_concurrency: int = 8,
+    compression_timeout: float = 60.0,
 ) -> None:
     """Start the FastAPI proxy server with dashboard."""
     import uvicorn
@@ -84,6 +180,11 @@ def run_proxy(
         provider_cache_ttl=provider_cache_ttl,
         backend=backend,
         shadow_mode=shadow_mode,
+        target_budget=target_budget,
+        budget_max_iterations=budget_max_iterations,
+        budget_policy=budget_policy,
+        max_compression_concurrency=max_compression_concurrency,
+        compression_timeout=compression_timeout,
         cache_pricing=CachePricing(
             uncached_input=uncached_input_price,
             cache_write=cache_write_price,
@@ -122,6 +223,29 @@ def main() -> None:
     compress_parser.add_argument("--protect-recent", type=int, default=0, help="Number of recent messages to protect")
     compress_parser.add_argument("--no-optimize", action="store_true", help="Disable compression")
     compress_parser.add_argument("--no-ccr", action="store_true", help="Disable CCR injection")
+
+    compress_parser.add_argument(
+        "--target-budget", "--budget", type=int, default=None,
+        help="Target conversation token estimate; over-budget results are explicitly reported",
+    )
+    compress_parser.add_argument(
+        "--min-budget", type=int, default=1,
+        help="Floor for an explicit budget (default: 1 token)",
+    )
+    compress_parser.add_argument(
+        "--max-iterations", type=int, default=3,
+        help="Maximum budget-aware compression attempts (default: 3)",
+    )
+
+    expand_parser = subparsers.add_parser("expand", help="Expand reversible diff/table/record payloads")
+    expand_parser.add_argument("input", nargs="?", default="-", help="Payload or compression-result file (default: stdin)")
+    expand_parser.add_argument("-o", "--output", default="-", help="Output file (default: stdout)")
+    expand_parser.add_argument("--format", choices=("auto", "diff", "table", "records"), default="auto")
+    expand_parser.add_argument("--message-index", type=int, default=None, help="Select string content from a message array or compression result")
+    expand_parser.add_argument("--max-output-chars", type=int, default=16 * 1024 * 1024)
+    expand_parser.add_argument("--max-rows", type=int, default=100_000)
+    expand_parser.add_argument("--max-segments", type=int, default=100_000)
+    expand_parser.add_argument("--max-records", type=int, default=100_000)
 
     # Proxy command
     proxy_parser = subparsers.add_parser("proxy", help="Start the FastAPI proxy server with dashboard")
@@ -175,7 +299,38 @@ def main() -> None:
         help="Measure compression and quality without mutating outbound context",
     )
 
-    args = parser.parse_args()
+    proxy_parser.add_argument(
+        "--target-budget", "--budget", type=int, default=None,
+        help="Target full-request token estimate, including frozen history and schemas",
+    )
+    proxy_parser.add_argument(
+        "--max-iterations", type=int, default=3,
+        help="Maximum budget compression attempts (default: 3)",
+    )
+
+    proxy_parser.add_argument(
+        "--budget-policy", choices=("forward", "reject"), default="forward",
+        help="Forward infeasible requests (default) or reject them locally with HTTP 413",
+    )
+
+    proxy_parser.add_argument(
+        "--compression-concurrency", type=int, default=8,
+        help="Maximum outstanding compression workers (default: 8)",
+    )
+    proxy_parser.add_argument(
+        "--compression-timeout", type=float, default=60.0,
+        help="Compression queue plus execution deadline in seconds (default: 60)",
+    )
+
+    args = parser.parse_args(sys.argv[1:] or ["compress"])
+
+    if args.command == "expand":
+        expand_stdin(
+            input_file=args.input, output_file=args.output, format=args.format,
+            message_index=args.message_index, max_output_chars=args.max_output_chars,
+            max_rows=args.max_rows, max_segments=args.max_segments, max_records=args.max_records,
+        )
+        return
 
     if args.command == "proxy" or (not args.command and "--host" in sys.argv):
         run_proxy(
@@ -193,6 +348,11 @@ def main() -> None:
             uncached_input_price=args.uncached_input_price,
             cache_write_price=args.cache_write_price,
             cache_read_price=args.cache_read_price,
+            target_budget=args.target_budget,
+            budget_max_iterations=args.max_iterations,
+            budget_policy=args.budget_policy,
+            max_compression_concurrency=args.compression_concurrency,
+            compression_timeout=args.compression_timeout,
         )
     else:
         # Default: compress mode (for backwards compatibility)
@@ -212,6 +372,9 @@ def main() -> None:
                 protect_recent=args.protect_recent,
                 no_optimize=args.no_optimize,
                 no_ccr=args.no_ccr,
+                target_budget=args.target_budget,
+                min_budget=args.min_budget,
+                max_iterations=args.max_iterations,
             )
 
 

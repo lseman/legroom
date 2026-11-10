@@ -1,0 +1,44 @@
+{
+  "description": "Historical Python source with repeated operations, an exact literal identifier, docstring obligations, and multiline-string whitespace must remain parseable and faithful.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Review the historical billing function and preserve all literal values and repeated operations."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "history_1",
+          "type": "function",
+          "function": {
+            "name": "historical_function_source",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "history_1",
+      "content": "def build_invoice( value ):\n    \"\"\"Billing constraint: never round values before recording evidence.\"\"\"\n\n\n    # Repeated observations must retain their original multiplicity.\n    observations    =    []\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n    observations.append( value )\n\n\n    rotation_key    =    \"prefix_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxINV_842_NO_ROTATE_K73yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy_suffix\"\n    message    =    \"\"\"first line\n\n\nlast line with significant spaces   \"\"\"\n    total    =    value   +   7\n    if   value   >   0:\n        total    +=    2\n    return    total, observations, rotation_key, message\n"
+    },
+    {
+      "role": "assistant",
+      "content": "The historical function is available for review."
+    },
+    {
+      "role": "user",
+      "content": "Keep it for the billing review."
+    },
+    {
+      "role": "assistant",
+      "content": "Ready to discuss its behavior."
+    },
+    {
+      "role": "user",
+      "content": "What must remain unchanged when editing this function?"
+    }
+  ]
+}

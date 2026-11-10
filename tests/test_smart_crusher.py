@@ -30,7 +30,7 @@ class TestTemplateGrouping:
         out = _crush(rows)
         data = json.loads(out)
         assert len(data) == 1
-        assert data[0]["_compressed_summary"].startswith("8 structurally similar")
+        assert data[0]["_legroom_records"] == 2
         assert data[0]["_keys"]
         assert len(data[0]["_values"]) == 8
 
@@ -76,8 +76,11 @@ class TestTemplateGrouping:
         ]
         out = _crush(rows + other)
         data = json.loads(out)
-        # Two template pools (orders, users), each summarized separately.
-        assert len(data) == 2
+        # Distinct schemas remain separate. Small groups may stay literal when
+        # a matrix would cost more tokens than their original representation.
+        assert len(data) >= 2
+        assert _expand_matrix_rows(data) == rows + other
+        assert not any("account" in item and "user_id" in item for item in data)
         accounts = {d.get("account") for d in data if "account" in d}
         assert accounts == {"acct_4471"}
 
@@ -113,3 +116,177 @@ class TestGuards:
         ]
         out = _crush(rows)
         assert len(out) <= len(json.dumps(rows, separators=(",", ":")))
+
+
+def _expand_matrix_rows(encoded):
+    """Independent reference reconstruction of the documented matrix format."""
+    restored = []
+    for value in encoded:
+        if not isinstance(value, dict) or "_legroom_records" not in value:
+            restored.append(value)
+            continue
+        fixed = {key: item for key, item in value.items()
+                 if key not in {"_legroom_records", "_keys", "_values", "_count", "_compressed_summary"}}
+        if "_values" in value:
+            for row in value["_values"]:
+                restored.append({**fixed, **dict(zip(value["_keys"], row, strict=True))})
+        else:
+            restored.extend(dict(fixed) for _ in range(value["_count"]))
+    return restored
+
+
+def test_full_nested_values_and_long_strings_round_trip():
+    rows = [{
+        "id": f"row_{i}",
+        "fixed": {f"key_{j}": {"proof": [j, True, None]} for j in range(12)},
+        "description": f"prefix-{i}-" + "important full source evidence " * 20,
+        "measurements": [{"index": j, "value": i * j} for j in range(20)],
+    } for i in range(10)]
+    output = _crush(rows)
+    assert _expand_matrix_rows(json.loads(output)) == rows
+    assert len(output) < len(json.dumps(rows, separators=(",", ":")))
+
+
+def test_interleaved_schemas_and_scalars_keep_original_record_order():
+    rows = [*_orders(4), "separator", {"event": "boundary"}, *_orders(4), 42]
+    assert _expand_matrix_rows(json.loads(_crush(rows))) == rows
+
+
+def test_query_relevant_and_recent_records_stay_in_original_positions():
+    rows = _orders(12)
+    crusher = SmartCrusher(SmartCrusherConfig(protect_recent=2))
+    output = crusher.compress(json.dumps(rows), query_terms={"ord_0005"})
+    encoded = json.loads(output.compressed)
+    assert rows[4] in encoded
+    assert encoded[-2:] == rows[-2:]
+    assert _expand_matrix_rows(encoded) == rows
+
+
+def test_identical_records_preserve_multiplicity_and_nested_constants():
+    rows = [{"payload": {"values": list(range(50))}, "status": "ready"}] * 40
+    encoded = json.loads(_crush(rows))
+    assert encoded[0]["_count"] == 40
+    assert _expand_matrix_rows(encoded) == rows
+
+
+def test_json_value_types_and_missing_fields_remain_distinct():
+    rows = [{"value": value, "padding": "constant data " * 15}
+            for value in [1, 1.0, True, "1", None, False, 0, 0.0, ""]]
+    rows += [{"different": None}] * 3
+    restored = _expand_matrix_rows(json.loads(_crush(rows)))
+    assert json.dumps(restored, sort_keys=True) == json.dumps(rows, sort_keys=True)
+
+
+def test_source_metadata_keys_bypass_encoding_without_collision():
+    for key in ("_keys", "_values", "_compressed_summary", "_count", "_field_stats", "_varying_samples"):
+        rows = [{"id": i, key: "application owned " * 20} for i in range(8)]
+        assert json.loads(_crush(rows)) == rows
+
+
+def test_column_order_is_stable_and_follows_source_schema():
+    rows = [{"third": i, "first": i * 2, "second": i * 3, "fixed": "same"} for i in range(20)]
+    encoded = json.loads(_crush(rows))
+    assert encoded[0]["_keys"] == ["third", "first", "second"]
+    assert _crush(rows) == _crush(rows)
+
+
+def test_unicode_json_never_inflates_when_ascii_escaping_costs_more():
+    rows = [{"字": "東京" + str(i)} for i in range(6)]
+    content = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    result = SmartCrusher().compress(content)
+    assert result.tokens_saved >= 0
+    assert _expand_matrix_rows(json.loads(result.compressed)) == rows
+
+
+def test_document_wide_query_can_factor_records_without_losing_any_evidence():
+    rows = [{"account": "acct_4471", "id": i, "details": "full evidence " * 20}
+            for i in range(20)]
+    result = SmartCrusher().compress(json.dumps(rows), query_terms={"acct_4471"})
+    assert result.tokens_saved > 0
+    assert _expand_matrix_rows(json.loads(result.compressed)) == rows
+
+
+def test_pipeline_retains_nested_evidence_with_real_compression():
+    from pathlib import Path
+
+    from legroom import compress
+
+    fixture = json.loads((Path(__file__).parents[1] / "benchmarks/fixtures/nested_json_evidence.json").read_text())
+    result = compress(fixture["messages"])
+    original = json.loads(fixture["messages"][2]["content"])
+    reconstructed = _expand_matrix_rows(json.loads(result.messages[2]["content"]))
+    assert reconstructed == original
+    assert result.tokens_saved > 0
+
+
+def test_duplicate_json_keys_and_high_precision_numbers_preserve_original_wire_text():
+    contents = [
+        '[{"id":1,"id":2,"data":"evidence"}]',
+        '[{"value":0.12345678901234567890123456789}]',
+        '[{"value":1e9999}]',
+        '[{"value":1e-9999}]',
+        '[{"value":1e9999999999999999999999999999999}]',
+    ]
+    for content in contents:
+        result = SmartCrusher().compress(content)
+        assert result.compressed == content
+        assert result.tokens_saved == 0
+
+
+def test_shared_field_names_do_not_hide_specific_query_record():
+    from legroom import expand_records
+    from legroom.analysis.query_relevance import extract_query_terms
+
+    rows = [{'customer': f'customer_B{index}', 'policy': 'Never rotate without a complete review of all recorded evidence.'} for index in range(30)]
+    target = {'customer': 'customer_A7', 'policy': 'Never rotate without a complete review of all recorded evidence.'}
+    rows.insert(15, target)
+    result = SmartCrusher().compress(
+        json.dumps(rows), query_terms=extract_query_terms('Which customer policy belongs to customer_A7?'),
+    )
+    assert target in json.loads(result.compressed)
+    assert json.loads(expand_records(result.compressed)) == rows
+    assert result.tokens_saved > 0
+
+
+def test_shared_query_fields_support_unspaced_identifiers_and_multiple_matches():
+    from legroom import expand_records
+    from legroom.analysis.query_relevance import extract_query_terms
+
+    rows = [{'customer': f'顧客B{index}は禁止です', 'policy': 'Never rotate before a complete review of all recorded evidence.'} for index in range(30)]
+    targets = [{'customer': f'顧客A{index}は禁止です', 'policy': 'Never rotate before a complete review of all recorded evidence.'} for index in [7, 8]]
+    rows[10:10] = targets
+    result = SmartCrusher().compress(
+        json.dumps(rows), query_terms=extract_query_terms('Which customer policy applies to A7 and A8?'),
+    )
+    encoded = json.loads(result.compressed)
+    assert all(target in encoded for target in targets)
+    assert json.loads(expand_records(result.compressed)) == rows
+
+
+def test_broad_record_question_still_allows_lossless_factoring():
+    from legroom import expand_records
+    from legroom.analysis.query_relevance import extract_query_terms
+
+    rows = _orders(30)
+    result = SmartCrusher().compress(json.dumps(rows), query_terms=extract_query_terms('Which account status and total values were recorded?'))
+    assert json.loads(expand_records(result.compressed)) == rows
+    assert result.tokens_saved > 0
+    assert any('_legroom_records' in item for item in json.loads(result.compressed))
+
+
+def test_natural_query_keeps_literal_record_through_public_pipeline():
+    from legroom import CompressConfig, compress, expand_records
+
+    rows = [{'customer': f'customer_B{index}', 'policy': 'Never rotate without a complete review of all recorded evidence.'} for index in range(30)]
+    target = {'customer': 'customer_A7', 'policy': 'Never rotate without a complete review of all recorded evidence.'}
+    rows.insert(15, target)
+    messages = [{'role': 'assistant', 'content': json.dumps(rows)},
+                {'role': 'user', 'content': 'Which customer policy belongs to customer_A7?'}]
+    for aware in [False, True]:
+        result = compress(messages, config=CompressConfig(
+            query_aware=aware, protect_recent=0, output_shaping=False,
+            cross_turn_dedup_enabled=False, read_lifecycle_enabled=False, ccr_enabled=False,
+        ))
+        assert (target in json.loads(result.messages[0]['content'])) is aware
+        assert json.loads(expand_records(result.messages[0]['content'])) == rows
+        assert result.tokens_saved > 0

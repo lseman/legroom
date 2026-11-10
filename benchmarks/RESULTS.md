@@ -1,4 +1,114 @@
-# Legroom Benchmark Results
+# Current offline benchmark evidence
+
+The current 14-trace suite passes every declared retention and structure check
+with the normal Legroom strategy. These checks do not measure downstream model
+answers, real provider token billing, or inference speed. No SOTA claim follows
+from these results.
+
+The matched budget sweep uses the same original conversation token fraction for
+all strategies, keeps protected content, and reports infeasible outputs openly:
+
+| Retained-token target | Legroom traces within budget | Declared checks passing |
+| --- | --- | --- |
+| 25% | 2 / 14 | 14 / 14 |
+| 50% | 5 / 14 | 14 / 14 |
+| 75% | 7 / 14 | 14 / 14 |
+
+Budget compression now measures normal caller settings before escalating. On
+`plain_text_query` at the 75% target, the normal candidate uses 1,163 tokens,
+below the 1,650-token limit. Omission markers now identify each removed source
+span rather than implying that all retained passages were originally adjacent. At tighter targets it still retries
+from original evidence. A fitting result stops the search; an infeasible search
+returns its smallest measured candidate and an explicit warning.
+
+A separate 2,000-record regression requests a specific observation under a
+200-token budget. A fixed 5% text ratio leaves 1,233 tokens; feedback-guided
+retries reach 189 tokens in three attempts while retaining the complete requested
+record. This is exact evidence-retention coverage, not a model-answer test.
+Run it with `python -m pytest tests/test_budget.py::test_feedback_reaches_long_document_budget_below_five_percent`.
+
+Machine-readable points, dependency versions, shared corpus/source hashes for
+standard and budget runs, and reproduction commands are in [current-results.json](current-results.json).
+Normal-suite results use three repetitions. Timing values are local observations,
+not a controlled performance comparison.
+
+The notes below predate this evaluation. Their “KV cache alignment” values are
+proxy metrics, not observed llama.cpp cache hits or measured prefill acceleration.
+Claims of runtime gains, correctness, or “SOTA” in those notes are unverified.
+
+---
+
+Lossless JSON groups use version 2: formal column/value metadata and an explicit
+record count replace the earlier prose summary. The public `expand_records()`
+decoder and CLI continue to read version-1 artifacts. Count validation still
+rejects accidentally missing rows, and full-source checks cover both formats.
+On `json_tool_results`, output falls from 885 to 865 tokens; on
+`nested_json_evidence`, it falls from 1,149 to 1,139 tokens. Both retain every
+record and the same query emphasis. Budget adherence remains unchanged.
+
+JSON and CSV evidence traces now require complete source round trips in addition
+to their existing checks. All 14 Legroom traces pass. On the CSV trace,
+the `head_tail` baseline retains both case-sensitive replica names and the full
+policy span, yet fails the new full-cell comparison. This exposes lost records
+that the three previous declared checks did not detect. The snapshot reflects
+the stronger grading protocol; these are still offline preservation checks.
+
+The suite now also includes `bulk_policy_patch`, a generated Git patch covering
+30 source files plus a rename, mode change, no-newline edit, and binary payload.
+Legroom reduces the full conversation from 4,102 to 2,260 estimated tokens
+(**44.9% saved**) while passing exact source round-trip and protocol checks.
+The persistent fixture test expands the output, reverse-applies it with Git, and
+verifies all restored file bytes, the rename, and the executable mode.
+This trace meets the 75% budget target but not the 25% or 50% targets. Adding it
+changes the corpus denominator; it does not improve adherence on the older traces.
+
+JSON query emphasis now uses distinguishing terms so natural questions are not
+diluted by shared field names or absent question words. On `json_tool_results`,
+matching cancelled-order rows stay literal rather than appearing only inside a
+matrix. With compact version-2 metadata, output is 865 tokens (12.9% savings from the
+993-token source conversation). Literal emphasis costs more than factoring every
+record, while the format change recovers 20 tokens from the prior 885-token result. Full-record checks and the 2/5/7 matched-budget
+adherence counts remain unchanged. Literal-row retention is covered by direct
+and pipeline tests; a downstream answer-quality gain has not been measured.
+
+## Experimental text selection
+
+`legroom_mmr` opts into bounded lexical MMR sentence selection. Compare it with
+`python benchmarks/run_benchmark.py --strategies legroom,legroom_mmr`.
+Both strategies pass all 14 trace checks with identical token counts on this
+corpus. A focused regression selects a separate approval constraint instead of
+a second repetitive background row at the same two-sentence budget. This is not
+sufficient evidence to change the default or claim better model answers.
+
+A separate warm 10,000-sentence local timing check observed medians of 48.5 ms
+for TF-IDF and 54.3 ms for MMR over five repetitions. The implementation limits
+reranking to 256 candidates, 64 query anchors, and 64 greedy choices, then fills
+remaining slots by TF-IDF rank. Query-protected sentences always survive.
+TF-IDF remains the default; MMR requires `text_selection_strategy="mmr"`.
+
+## Retrieval-store admission microbenchmark
+
+Atomic admission now validates an eviction plan before mutating the LRU, rather
+than copying every retained entry on each write. Filling the store therefore
+avoids repeated whole-store copies. Lease and byte/entry capacity checks remain
+part of admission.
+
+Reproduce with `python benchmarks/run_store_benchmark.py`. The five-repeat local
+snapshot in [store-results.json](store-results.json) records the source hash and
+Python version:
+
+| Capacity | Fill median | Full-store admission median | Snapshot median |
+| --- | --- | --- | --- |
+| 1,000 | 1.02 ms | 1.25 µs | 0.054 ms |
+| 10,000 | 10.95 ms | 1.27 µs | 0.574 ms |
+
+These measurements use short strings, an entry limit, and no byte limit. They
+cover local storage operations, not inference latency, concurrent throughput,
+large-payload hashing, or the worst case where leases block many eviction
+candidates. Snapshot creation still copies LRU metadata once per speculative
+attempt while sharing the retained immutable data.
+
+# Historical benchmark notes
 
 ## llamacpp KV Cache Alignment & Context Compression
 

@@ -17,17 +17,33 @@ class AdaptedConversation:
     field: str
     indices: tuple[int, ...]
 
-    def apply(self, body: dict[str, Any], conversation: Conversation) -> bool:
-        if len(conversation.messages) != len(self.indices):
-            raise ValueError("Compression must preserve provider message count")
+    def apply(
+        self, body: dict[str, Any], conversation: Conversation, *, allow_system_prefix: bool = False,
+    ) -> bool:
+        extra = len(conversation.messages) - len(self.indices)
+        prefix = conversation.messages[:extra] if extra > 0 else ()
+        if extra != 0:
+            if not allow_system_prefix or extra != 1 or self.provider != "openai_chat":
+                raise ValueError("Compression must preserve provider message count")
+            for message in prefix:
+                native = message.to_mapping()
+                if native.get("role") != "system" or not isinstance(native.get("content"), str) or set(native) != {"role", "content"}:
+                    raise ValueError("Only plain system instruction prefixes may be inserted")
+        selected = conversation.messages[extra:] if extra > 0 else conversation.messages
         original = body[self.field]
         replacement = list(original)
-        for index, message in zip(self.indices, conversation.messages, strict=True):
+        for index, message in zip(self.indices, selected, strict=True):
             replacement[index] = message.to_mapping()
+        if prefix:
+            # Cache mode freezes earlier history. Insert at the start of the
+            # selected view rather than rewriting that frozen prefix.
+            insertion = self.indices[0] if self.indices else 0
+            replacement[insertion:insertion] = [message.to_mapping() for message in prefix]
         if replacement == original:
             return False
         body[self.field] = replacement
         return True
+
 
 
 class ProviderAdapter(Protocol):

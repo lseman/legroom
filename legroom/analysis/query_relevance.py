@@ -10,6 +10,9 @@ even when they'd otherwise be summarized away as redundant.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 _STOPWORDS = {
@@ -26,20 +29,74 @@ _STOPWORDS = {
     "only", "own", "same", "so", "than", "too", "very", "just", "about",
 }
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_HAN_KANA_RUN = re.compile(r"[\u3005\u3007\u303b\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\U00020000-\U0002fa1f]+")
+_QUOTED_SHORT_TERM = re.compile(
+    r"""(["'`])([A-Za-z0-9_]{1,2})\1|\u201c([A-Za-z0-9_]{1,2})\u201d|\u2018([A-Za-z0-9_]{1,2})\u2019"""
+)
+
+
+
+def lexical_terms(text: str) -> list[str]:
+    """Unicode word matching without modifying the source evidence.
+
+    NFC makes canonically equivalent accent encodings match. Case folding
+    handles Unicode caseless matching, including multi-character folds.
+    This is lexical matching, not translation or language-specific segmentation.
+    """
+    return _WORD_RE.findall(unicodedata.normalize("NFC", text).casefold())
+
+
+def _normalized_query_terms(terms: set[str]) -> set[str]:
+    return {word for term in terms for word in lexical_terms(term)}
+
+
+def _matching_terms(words: list[str], terms: set[str]) -> tuple[set[str], int]:
+    """Match words plus literal spans in unspaced Han/kana text.
+
+    Script boundaries separate identifiers, without enabling ASCII substrings.
+    Native spans require at least two characters; this is not morphological
+    segmentation, translation, or fuzzy matching.
+    """
+    if not terms:
+        return set(), 0
+    matched = terms.intersection(words)
+    count = sum(word in matched for word in words)
+    native_words = [word for word in words if not word.isascii() and _HAN_KANA_RUN.search(word)]
+    if not native_words:
+        return matched, count
+    native_terms = {term for term in terms if len(term) >= 2 and _HAN_KANA_RUN.fullmatch(term)}
+    for word in native_words:
+        fragments = {part for part in _HAN_KANA_RUN.split(word) if part}
+        found = terms.intersection(fragments)
+        found.update(term for term in native_terms if term in word)
+        if found:
+            if word not in matched:
+                count += 1
+            matched.update(found)
+    return matched, count
 
 
 def extract_query_terms(query: str) -> set[str]:
-    """Extract lowercased, non-stopword terms from a query string.
+    """Extract lexical query signals, preserving short explicit identifiers.
 
-    Terms shorter than 3 characters are dropped — they're mostly noise
-    (articles, prepositions the stopword list missed) and rarely carry
-    the kind of specific signal (an id, a name, a keyword) this is for.
+    Non-stopwords of at least two characters survive. Uppercase two-letter
+    ASCII words are acronym/code cues even when their lowercase forms are stop
+    words. Quoted one/two-character ASCII identifiers also survive filtering.
+    Matching remains caseless; source evidence is never rewritten.
     """
     if not query:
         return set()
-    words = _WORD_RE.findall(query.lower())
-    return {w for w in words if len(w) >= 3 and w not in _STOPWORDS}
+    original = unicodedata.normalize("NFC", query)
+    terms = {word for word in lexical_terms(original) if len(word) >= 2 and word not in _STOPWORDS}
+    terms.update(
+        word.casefold() for word in _WORD_RE.findall(original)
+        if len(word) == 2 and word.isascii() and word.isalpha() and word.isupper()
+    )
+    for match in _QUOTED_SHORT_TERM.finditer(original):
+        term = match.group(2) or match.group(3) or match.group(4)
+        terms.add(term.casefold())
+    return terms
 
 
 def query_relevance(content: str, query_terms: set[str]) -> float:
@@ -53,21 +110,37 @@ def query_relevance(content: str, query_terms: set[str]) -> float:
     if not query_terms or not content:
         return 0.0
 
-    content_words = _WORD_RE.findall(content.lower())
+    query_terms = _normalized_query_terms(query_terms)
+    content_words = lexical_terms(content)
     if not content_words:
         return 0.0
 
-    content_word_set = set(content_words)
-    matched = query_terms & content_word_set
+    matched, match_count = _matching_terms(content_words, query_terms)
     if not matched:
         return 0.0
 
     coverage = len(matched) / len(query_terms)
 
-    match_count = sum(1 for w in content_words if w in matched)
     density = min(match_count / len(content_words) * 10, 1.0)
 
     return min(0.75 * coverage + 0.25 * density, 1.0)
+
+
+def distinguishing_query_terms(contents: Sequence[str], query_terms: set[str]) -> set[str]:
+    """Prefer query terms that identify particular records within a document.
+
+    Shared field names should not pin every record when the question names a
+    specific entity. Broad queries retain all matching records conservatively.
+    """
+    if not query_terms:
+        return set()
+    query_terms = _normalized_query_terms(query_terms)
+    frequencies: Counter[str] = Counter()
+    for content in contents:
+        matched, _ = _matching_terms(lexical_terms(content), query_terms)
+        frequencies.update(matched)
+    distinctive = {term for term, count in frequencies.items() if count <= len(contents) / 2}
+    return distinctive or query_terms
 
 
 def latest_query_terms(messages: list[dict[str, Any]]) -> set[str]:

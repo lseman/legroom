@@ -144,3 +144,156 @@ def test_composite_evaluator_keeps_strongest_evidence_kind():
     assert result.score == 0.8
     assert not result.passed
     assert result.evidence_kind == "task_verified"
+
+
+def test_contains_check_requires_relationship_in_one_scoped_payload():
+    from legroom.analysis.evaluation import DeclaredCheck, DeclaredChecksEvaluator
+
+    fixture = Fixture("association", "", [], (), (
+        DeclaredCheck("order payment association", (0, "content"),
+                      "order_id=ord_19 payment_ref=pay_731", "contains"),
+    ))
+    evaluator = DeclaredChecksEvaluator()
+    correct = [{"role": "tool", "content": "INFO order_id=ord_19 payment_ref=pay_731 amount=82"}]
+    disconnected = [{"role": "tool", "content": "order_id=ord_19 payment_ref=pay_002"},
+                    {"role": "tool", "content": "order_id=ord_20 payment_ref=pay_731"}]
+    assert evaluator.evaluate(fixture, correct).passed
+    assert not evaluator.evaluate(fixture, disconnected).passed
+    assert evaluator.evaluate(fixture, correct).evidence_kind == "heuristic"
+
+
+def test_contains_checks_validate_their_contract():
+    from legroom.analysis.evaluation import DeclaredCheck
+
+    for expected in (None, 7, "", []):
+        with pytest.raises(ValueError, match="non-empty"):
+            DeclaredCheck("invalid", (), expected, "contains")
+    with pytest.raises(ValueError, match="match"):
+        DeclaredCheck("invalid", (), "x", "regex")
+
+
+def test_invariants_require_structural_fields_on_same_message():
+    from legroom.analysis.evaluation import _invariant_score
+
+    original = [
+        {"role": "tool", "tool_call_id": "a", "name": "alpha", "content": "1"},
+        {"role": "tool", "tool_call_id": "b", "name": "beta", "content": "2"},
+        {"role": "user", "content": "continue"},
+    ]
+    swapped = [
+        {**original[0], "name": "beta"}, {**original[1], "name": "alpha"}, original[-1]
+    ]
+    assert _invariant_score(original, original) == 1
+    assert _invariant_score(original, swapped) < 1
+    assert _invariant_score([original[0], original[0]], [original[0]]) < 1
+
+
+def test_suite_isolates_mutating_strategies_and_repeat_trials():
+    messages = [{"role": "user", "content": "original"}]
+    fixture = Fixture("isolation", "", messages, ("original",))
+    calls = []
+
+    def mutate(source, model):
+        calls.append(source[0]["content"])
+        source[0]["content"] = "changed"
+        return source
+
+    report = EvaluationSuite("isolated", (fixture,), strategies={
+        "mutating": mutate, "identity": lambda source, model: source,
+    }).run(model="gpt-4o", repeat=2)
+    assert calls == ["original", "original"]
+    assert messages[0]["content"] == "original"
+    assert not report.points[0].task_passed
+    assert report.points[1].task_passed
+
+
+def test_python_ast_checks_reject_broken_code_even_when_keywords_survive():
+    from legroom.analysis.evaluation import DeclaredCheck, DeclaredChecksEvaluator
+
+    source = 'def compute(value):\n    return "important literal", value + 1\n'
+    fixture = Fixture("python", "", [], ("important literal",), (
+        DeclaredCheck("valid Python structure", (0, "content"), source, "python_ast"),
+    ))
+    evaluator = DeclaredChecksEvaluator()
+    equivalent = [{"role": "tool", "content": 'def compute (value ):\n    return "important literal",value +1\n'}]
+    corrupted = [{"role": "tool", "content": 'def compute(value):\nreturn "important literal", value + 1\n'}]
+    assert evaluator.evaluate(fixture, equivalent).passed
+    assert not evaluator.evaluate(fixture, corrupted).passed
+    assert ExpectedTermsEvaluator().evaluate(fixture, corrupted).passed
+
+
+def test_json_roundtrip_checks_detect_type_relationship_and_count_loss():
+    from legroom.analysis.evaluation import DeclaredCheck, DeclaredChecksEvaluator, Fixture
+    from legroom.compressors.smart_crusher import SmartCrusher
+
+    source = json.dumps([{'id': index, 'active': True, 'policy': 'Exact approval evidence must remain attached to each identifier.'} for index in range(30)])
+    fixture = Fixture('records', '', [], (), (
+        DeclaredCheck('all record values', (0, 'content'), source, 'json_records'),
+    ))
+    evaluator = DeclaredChecksEvaluator()
+    packed = SmartCrusher().compress(source).compressed
+    assert evaluator.evaluate(fixture, [{'content': packed}]).passed
+    for changed in [
+        json.loads(source)[:-1],
+        [{**item, 'active': 1} for item in json.loads(source)],
+        [{**item, 'id': 0} for item in json.loads(source)],
+    ]:
+        assert not evaluator.evaluate(fixture, [{'content': json.dumps(changed)}]).passed
+
+
+def test_json_roundtrip_checks_preserve_precision_and_reject_duplicate_keys():
+    from legroom.analysis.evaluation import DeclaredCheck, DeclaredChecksEvaluator, Fixture
+
+    source = '[{"amount":1.234567890123456789,"id":"A"}]'
+    fixture = Fixture('precision', '', [], (), (
+        DeclaredCheck('exact numeric value', (0, 'content'), source, 'json_records'),
+    ))
+    evaluator = DeclaredChecksEvaluator()
+    assert evaluator.evaluate(fixture, [{'content': source}]).passed
+    assert not evaluator.evaluate(fixture, [{'content': '[{"amount":1.2345678901234567,"id":"A"}]'}]).passed
+    assert not evaluator.evaluate(fixture, [{'content': '[{"amount":1.234567890123456789,"id":"B","id":"A"}]'}]).passed
+    zeros = Fixture('signed_zero', '', [], (), (
+        DeclaredCheck('signed floating zero', (0, 'content'), '[-0.0]', 'json_records'),
+    ))
+    assert not evaluator.evaluate(zeros, [{'content': '[0.0]'}]).passed
+
+
+def test_table_and_diff_checks_restore_source_before_comparison():
+    from legroom.analysis.evaluation import DeclaredCheck, DeclaredChecksEvaluator, Fixture
+    from legroom.compressors.csv_compressor import CSVCompressor
+
+    source = 'id,policy\n' + ''.join(f'{index},Never rotate do-not-rotate-K73 before approval.\n' for index in range(30))
+    fixture = Fixture('table', '', [], (), (
+        DeclaredCheck('all cells', (0, 'content'), source, 'table_cells'),
+    ))
+    evaluator = DeclaredChecksEvaluator()
+    assert evaluator.evaluate(fixture, [{'content': CSVCompressor().compress(source).compressed}]).passed
+    assert not evaluator.evaluate(fixture, [{'content': source.replace('K73', 'K74', 1)}]).passed
+    assert not evaluator.evaluate(fixture, [{'content': 'not a table'}]).passed
+    patch = '--- a/policy\n+++ b/policy\n@@ -1 +1 @@\n-old\n+new\n'
+    fixture = Fixture('patch', '', [], (), (
+        DeclaredCheck('exact patch', (0, 'content'), patch, 'diff_bytes'),
+    ))
+    packed = json.dumps({'_legroom_diff': 1, 'dictionary': [patch], 'segments': [0]})
+    assert evaluator.evaluate(fixture, [{'content': packed}]).passed
+    assert not evaluator.evaluate(fixture, [{'content': patch.rstrip()}]).passed
+
+
+def test_manifest_expected_from_uses_original_fixture_messages(tmp_path):
+    from legroom.analysis.evaluation import EvaluationSuite
+
+    fixture = {'description': 'Source checks', 'messages': [{'role': 'tool', 'content': '[{"id":1}]'}]}
+    (tmp_path / 'source.json').write_text(json.dumps(fixture))
+    manifest = {'schema_version': 2, 'name': 'source-checks', 'fixtures': [{
+        'path': 'source.json', 'checks': [{'name': 'all rows', 'path': [0, 'content'],
+                                         'match': 'json_records', 'expected_from': [0, 'content']}],
+    }]}
+    path = tmp_path / 'suite.json'
+    path.write_text(json.dumps(manifest))
+    suite = EvaluationSuite.load(path)
+    assert suite.fixtures[0].declared_checks[0].expected == fixture['messages'][0]['content']
+    for reference in [[9, 'content'], [True, 'content'], 'invalid']:
+        manifest['fixtures'][0]['checks'][0]['expected_from'] = reference
+        path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError):
+            EvaluationSuite.load(path)

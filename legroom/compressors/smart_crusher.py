@@ -15,14 +15,42 @@ Improvements over the original:
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from ..analysis.query_relevance import query_relevance
+from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .adaptive_sizer import compute_optimal_k
 from .compressor_registry import CompressOutput
+
+
+def _exact_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object keys cannot be factored losslessly")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"nonstandard JSON constant: {value}")
+
+
+def _exact_json_float(value: str) -> float:
+    parsed = float(value)
+    # JSON may contain more decimal precision/range than a Python float can
+    # reserialize. Preserve the original document instead of rounding evidence.
+    try:
+        exact = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("decimal exponent is outside supported range") from exc
+    if exact != Decimal(str(parsed)):
+        raise ValueError("decimal value cannot round-trip through float serialization")
+    return parsed
 
 
 @dataclass
@@ -81,12 +109,12 @@ class SmartCrusher:
     ) -> CompressOutput:
         """Compress JSON content."""
         try:
-            data = json.loads(content)
+            data = json.loads(content, object_pairs_hook=_exact_json_object, parse_float=_exact_json_float, parse_constant=_reject_json_constant)
             if isinstance(data, list):
                 tokens_before = count_tokens(content, model)
                 baseline = json.dumps(data, separators=(",", ":"))
                 baseline_tokens = count_tokens(baseline, model)
-                crushed = self._crush_array(data, {}, query_terms or set())
+                crushed = self._crush_array(data, {}, query_terms or set(), model)
                 compressed = json.dumps(crushed, separators=(",", ":"))
                 tokens_after = count_tokens(compressed, model)
                 # Never inflate: if crushing did not beat the compact
@@ -94,6 +122,8 @@ class SmartCrusher:
                 # may still save tokens).
                 if tokens_after >= baseline_tokens:
                     compressed, tokens_after = baseline, baseline_tokens
+                if tokens_after > tokens_before:
+                    compressed, tokens_after = content, tokens_before
                 return CompressOutput(
                     compressed=compressed,
                     original_token_count=tokens_before,
@@ -110,11 +140,13 @@ class SmartCrusher:
         )
 
     def _crush_array(
-        self, items: list, metadata: dict, query_terms: set[str] | None = None
+        self, items: list, metadata: dict, query_terms: set[str] | None = None, model: str = "gpt-4o"
     ) -> list:
         """Compress an array of items."""
         if len(items) <= 1:
             return items
+        if self.config.key_shortening and self.config.compress_varying_fields:
+            return self._pack_ordered_templates(items, metadata, query_terms or set(), model)
 
         # Protect recent items (rolling window)
         protect_recent = metadata.get("protect_recent", self.config.protect_recent)
@@ -126,7 +158,7 @@ class SmartCrusher:
         if query_terms:
             still_to_compress = []
             for item in to_compress:
-                item_text = item if isinstance(item, str) else json.dumps(item)
+                item_text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
                 if query_relevance(
                     item_text, query_terms
                 ) >= self.config.query_relevance_threshold:
@@ -198,6 +230,65 @@ class SmartCrusher:
 
         result.extend(relevant)
         result.extend(recent)
+        return result
+
+    def _pack_ordered_templates(
+        self, items: list, metadata: dict, query_terms: set[str], model: str,
+    ) -> list:
+        """Lossless matrix factoring over contiguous, same-key record runs.
+
+        Full values are retained, so diversity/entropy does not justify dropping
+        records or skipping factoring. Reserved source keys bypass this encoding
+        to avoid confusing application fields with matrix metadata.
+        """
+        reserved = {"_legroom_records", "_keys", "_values", "_compressed_summary", "_count", "_content", "_field_stats", "_varying_samples"}
+        if any(isinstance(item, dict) and reserved.intersection(item) for item in items):
+            return items
+        protect_recent = max(0, metadata.get("protect_recent", self.config.protect_recent))
+        protected_from = len(items) - protect_recent
+        eligible = {index for index, item in enumerate(items)
+                    if isinstance(item, dict) and index < protected_from}
+        relevant_indices: set[int] = set()
+        if query_terms:
+            texts = {index: json.dumps(items[index], ensure_ascii=False) for index in eligible}
+            evidence_terms = distinguishing_query_terms(list(texts.values()), query_terms)
+            relevant_indices = {index for index, text in texts.items() if query_relevance(
+                text, evidence_terms,
+            ) >= self.config.query_relevance_threshold}
+        # A document-wide question does not distinguish any particular row.
+        # All values and relationships still survive matrix factoring; pinning
+        # every row verbatim would prevent even this lossless representation.
+        if relevant_indices == eligible:
+            relevant_indices.clear()
+        result: list = []
+        group: list[dict] = []
+        keys: set[str] | None = None
+
+        def flush() -> None:
+            if len(group) >= self.config.min_group_size:
+                candidate = self._summarize_group(group)
+                encoded = json.dumps(candidate, separators=(",", ":"))
+                original = json.dumps(group, separators=(",", ":"))
+                if count_tokens(encoded, model) < count_tokens(original, model):
+                    result.append(candidate)
+                else:
+                    result.extend(group)
+            else:
+                result.extend(group)
+            group.clear()
+
+        for index, item in enumerate(items):
+            if not isinstance(item, dict) or index >= protected_from or index in relevant_indices:
+                flush()
+                keys = None
+                result.append(item)
+                continue
+            item_keys = set(item)
+            if item_keys != keys:
+                flush()
+                keys = item_keys
+            group.append(item)
+        flush()
         return result
 
     # ------------------------------------------------------------------
@@ -411,13 +502,23 @@ class SmartCrusher:
             k: v for k, v in group[0].items() if k not in varying
         }
 
+        # Matrix encoding retains all source values, including nested objects.
+        # Avoid computing sampled field statistics that the matrix discards.
+        if self.config.key_shortening and self.config.compress_varying_fields:
+            summary = dict(fixed_fields)
+            summary["_legroom_records"] = 2
+            summary["_count"] = len(group)
+            if varying:
+                self._apply_key_shortening(summary, group, varying)
+            return summary
+
         # Compress nested objects if enabled
         if self.config.nested_compression:
             fixed_fields = {
                 k: self._compress_nested(v) for k, v in fixed_fields.items()
             }
 
-        summary: dict[str, Any] = dict(fixed_fields)
+        summary = dict(fixed_fields)
 
         # Build varying field summaries
         field_stats = {}
@@ -485,7 +586,7 @@ class SmartCrusher:
             row = []
             for key in keys:
                 if isinstance(item, dict) and key in item:
-                    row.append(self._compress_field_value(item[key], key, len(group)))
+                    row.append(item[key])
                 else:
                     row.append(None)
             values.append(row)
@@ -495,8 +596,8 @@ class SmartCrusher:
 
         # Remove the verbose _varying_samples and _field_stats since
         # the matrix representation is more compact
-        del summary["_varying_samples"]
-        del summary["_field_stats"]
+        summary.pop("_varying_samples", None)
+        summary.pop("_field_stats", None)
 
     def _compress_nested(self, value: Any) -> Any:
         """Recursively compress nested objects within field values.
@@ -542,9 +643,8 @@ class SmartCrusher:
         if not items or not all(isinstance(i, dict) for i in items):
             return []
 
-        all_keys = set()
-        for item in items:
-            all_keys.update(item.keys())
+        # First-seen order is deterministic and matches the source schema.
+        all_keys = dict.fromkeys(key for item in items for key in item)
 
         varying = []
         for key in all_keys:
@@ -553,9 +653,7 @@ class SmartCrusher:
                 if key in item:
                     val = item[key]
                     values.add(
-                        json.dumps(val, sort_keys=True)
-                        if isinstance(val, (dict, list))
-                        else str(val)
+                        json.dumps(val, sort_keys=True, separators=(",", ":"))
                     )
                     if len(values) > 1:
                         varying.append(key)
@@ -658,3 +756,87 @@ class SmartCrusher:
             return None
         else:
             return str(value)
+
+
+def expand_records(
+    content: str, *, max_records: int = 100_000, max_output_chars: int = 16 * 1024 * 1024,
+) -> str:
+    """Restore versioned lossless record matrices to a JSON array.
+
+    Literal array members and nested values stay literal. Untagged content,
+    including legacy lossy summaries, passes through. Expansion is bounded by
+    record count and canonical serialized characters before materialization.
+    """
+    if max_records <= 0 or max_output_chars <= 0:
+        raise ValueError("record expansion limits must be positive")
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(data, list) or not any(
+        isinstance(item, dict) and "_legroom_records" in item for item in data
+    ):
+        return content
+    # Avoid silently rounding precision-sensitive literal members or accepting
+    # duplicate keys while expanding an otherwise valid matrix.
+    data = json.loads(content, object_pairs_hook=_exact_json_object, parse_float=_exact_json_float, parse_constant=_reject_json_constant)
+    metadata = {"_legroom_records", "_compressed_summary", "_keys", "_values", "_count"}
+    restored: list[Any] = []
+    size = 2  # Surrounding array brackets.
+
+    def append_records(records: list[Any], *, repeat: int = 1) -> None:
+        nonlocal size
+        count = len(records) * repeat
+        if len(restored) + count > max_records:
+            raise ValueError("expanded records exceed record limit")
+        added = sum(len(json.dumps(record, ensure_ascii=False, separators=(",", ":"))) for record in records) * repeat
+        size += added + count - (1 if not restored and count else 0)
+        if size > max_output_chars:
+            raise ValueError("expanded records exceed character limit")
+        for _ in range(repeat):
+            restored.extend(records)
+
+    for item in data:
+        if not isinstance(item, dict) or "_legroom_records" not in item:
+            append_records([item])
+            continue
+        version = item["_legroom_records"]
+        if type(version) is not int or version not in {1, 2}:
+            raise ValueError("unsupported record encoding version")
+        if version == 1:
+            summary = item.get("_compressed_summary")
+            match = re.fullmatch(r"(\d+) structurally similar items \((\d+) varying fields\)", summary) if isinstance(summary, str) else None
+            if match is None:
+                raise ValueError("invalid record summary")
+            count, width = map(int, match.groups())
+        else:
+            if "_compressed_summary" in item:
+                raise ValueError("version 2 records do not use prose summaries")
+            if "_values" in item or "_keys" in item:
+                if not isinstance(item.get("_values"), list) or not isinstance(item.get("_keys"), list):
+                    raise ValueError("invalid record matrix shape")
+                count, width = item.get("_count", 0), len(item["_keys"])
+            else:
+                count, width = item.get("_count", 0), 0
+        if type(count) is not int or count < 1 or len(restored) + count > max_records:
+            raise ValueError("expanded records exceed record limit")
+        fixed = {key: value for key, value in item.items() if key not in metadata}
+        if {"_field_stats", "_varying_samples", "_content"}.intersection(fixed):
+            raise ValueError("lossy summaries cannot be expanded as exact records")
+        if "_values" in item or "_keys" in item:
+            keys, values = item.get("_keys"), item.get("_values")
+            if ((version == 1 and "_count" in item) or not isinstance(keys, list) or not isinstance(values, list)
+                    or len(keys) != width or len(values) != count
+                    or not all(isinstance(key, str) for key in keys)):
+                raise ValueError("invalid record matrix shape")
+            if len(set(keys)) != len(keys) or set(keys).intersection(fixed) or set(keys).intersection(metadata):
+                raise ValueError("record matrix keys overlap or repeat")
+            for row in values:
+                if not isinstance(row, list) or len(row) != len(keys):
+                    raise ValueError("invalid record matrix row width")
+                append_records([{**fixed, **dict(zip(keys, row, strict=True))}])
+        else:
+            if width != 0 or type(item.get("_count")) is not int or item["_count"] != count:
+                raise ValueError("invalid repeated record count")
+            append_records([fixed], repeat=count)
+    return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))

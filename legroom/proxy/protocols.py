@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..analysis.tokenizer import count_tokens, count_tokens_messages
 from ..integration.provider_adapters import AdaptedConversation, adapter_for_path
 from ..runtime.ir import Conversation
 
@@ -23,9 +25,9 @@ class CompressionView:
     indices: tuple[int, ...] | None = None
     adapted: AdaptedConversation | None = None
 
-    def apply(self, body: dict[str, Any], compressed: list[dict[str, Any]]) -> bool:
+    def apply(self, body: dict[str, Any], compressed: list[dict[str, Any]], *, allow_system_prefix: bool = False) -> bool:
         if self.adapted is not None:
-            return self.adapted.apply(body, Conversation.from_mappings(compressed))
+            return self.adapted.apply(body, Conversation.from_mappings(compressed), allow_system_prefix=allow_system_prefix)
         original = body[self.field]
         if self.indices is not None:
             if len(compressed) != len(self.indices):
@@ -71,3 +73,40 @@ def normalize_mode(value: str) -> ProxyMode:
     if normalized not in {"token", "cache"}:
         raise ValueError("mode must be 'token' or 'cache'")
     return normalized  # type: ignore[return-value]
+
+
+def estimate_request_tokens(body: dict[str, Any], view: CompressionView) -> int:
+    """Estimate full native input, including frozen items and request metadata.
+
+    This is a local estimate, not provider billing or a multimodal token count.
+    Opaque Responses items and request-level fields (including tools/instructions)
+    use their serialized JSON cost rather than disappearing from the budget.
+    """
+    items = body.get(view.field, [])
+    if view.protocol == "openai_chat":
+        messages = items
+        opaque = []
+    else:
+        messages = [item for item in items if item.get("type", "message") == "message"
+                    and item.get("role") in {"system", "developer", "user", "assistant"}
+                    and "content" in item]
+        opaque = [item for item in items if not (
+            item.get("type", "message") == "message"
+            and item.get("role") in {"system", "developer", "user", "assistant"}
+            and "content" in item
+        )]
+    total = count_tokens_messages(messages, view.model, protocol="openai_chat" if view.protocol == "openai_chat" else "openai_responses")
+    # Preserve the cost of provider fields not handled by message framing.
+    residual = [{key: value for key, value in message.items()
+                 if key not in {"role", "content", "name", "tool_call_id", "call_id", "tool_calls", "function_call"}}
+                for message in messages]
+    residual = [item for item in residual if item]
+    if residual:
+        total += count_tokens(json.dumps(residual, ensure_ascii=False, separators=(",", ":")), view.model)
+    if opaque:
+        total += count_tokens(json.dumps(opaque, ensure_ascii=False, separators=(",", ":")), view.model)
+    overhead = {key: value for key, value in body.items()
+                if key not in {view.field, "model", "stream"}}
+    if overhead:
+        total += count_tokens(json.dumps(overhead, ensure_ascii=False, separators=(",", ":")), view.model)
+    return total

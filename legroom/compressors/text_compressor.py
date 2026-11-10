@@ -1,7 +1,7 @@
 """Text compressor — sentence-level compression with TF-IDF ranking.
 
 Optimized with:
-  1. Pre-computed IDF scores (cached per unique vocabulary set)
+  1. Per-document IDF scores computed in one pass
   2. Sentence splitting cache to avoid re-splitting identical content
   3. Combined whitespace normalization where possible
   4. Fast dict lookups for IDF scoring
@@ -15,8 +15,12 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import sys
 from collections import Counter, OrderedDict
+from threading import RLock
+from typing import Literal
 
+from ..analysis.query_relevance import distinguishing_query_terms, lexical_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -29,7 +33,7 @@ _ABBREVS = frozenset(
     [
         "Mr", "Mrs", "Ms", "Dr", "Prof", "Sr", "Jr",
         "vs", "etc",
-        "e.g", "i.e",
+        "e.g", "i.e", "E.g", "I.e", "U.S", "U.K",
         "Inc", "Ltd", "Corp", "Co", "St", "Ave", "Blvd",
         "Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun",
@@ -38,16 +42,14 @@ _ABBREVS = frozenset(
     ]
 )
 
-# Regex: split on sentence-ending punctuation followed by whitespace and a
-# capital letter or start-of-string.  We use a lookahead so the delimiter
-# stays attached to the preceding sentence.
-_SENTENCE_SPLIT = re.compile(
-    r"(?<=[.!?])"
-    r"\s+"
-    r"(?=[A-Z\"\'\(\[])"  # next sentence starts with upper-case, quote, or paren
-    r"|"
-    r"\n+"  # newlines are also sentence boundaries
+# Match candidate boundaries, including closing quotes/brackets. Western
+# boundaries require a following capital/opening delimiter; CJK punctuation
+# terminates sentences without requiring whitespace or case.
+_SENTENCE_BOUNDARY = re.compile(
+    r"""(?P<western>[.!?])(?P<wclose>["'”’»）)\]」』】》〉]*)\s+"""  # noqa: RUF001 — intentional Unicode sentence punctuation
+    r"""|(?P<cjk>[。！？])(?P<cclose>["'”’»）)\]」』】》〉]*)[ \t]*"""  # noqa: RUF001 — intentional Unicode sentence punctuation
 )
+_SENTENCE_OPENERS = frozenset('"\'(（[【“‘«「『')  # noqa: RUF001 — intentional Unicode sentence punctuation
 
 # Pre-compiled whitespace normalization patterns for text_compressor.compress
 # Note: 3 separate re.sub calls are faster than a Python character loop
@@ -56,74 +58,96 @@ _WS_NORM = re.compile(r"[ \t]+")
 _NL_TRIPLE = re.compile(r"\n{3,}")
 _WS_NL = re.compile(r"[ \t]+\n")
 
-_COMPRESS_SUMMARY = "[~{n} omitted sentences of technical details]"
+_COMPRESS_SUMMARY = "[~{n} sentences omitted]"
 
-# Sentence splitting cache (avoids re-splitting identical content)
-_sentence_split_cache: OrderedDict[str, list[str]] = OrderedDict()
-_SENTENCE_SPLIT_CACHE_MAX = 512
+class _SentenceSplitCache:
+    """Bound retained Python strings/tuples, with immutable shared values.
+
+    Accounting includes keys, sentence strings, and tuple storage using
+    ``sys.getsizeof``. OrderedDict nodes and the lock add bounded overhead.
+    Splitting and hashing happen outside the lock so independent callers can
+    proceed concurrently. Oversized results bypass admission.
+    """
+
+    def __init__(self, max_entries: int = 512, max_bytes: int = 8 * 1024 * 1024) -> None:
+        if max_entries < 0 or max_bytes < 0:
+            raise ValueError("cache capacities must be nonnegative")
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._cache: OrderedDict[str, tuple[tuple[str, ...], int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = RLock()
+
+    def split(self, text: str) -> list[str]:
+        if not self.max_entries or not self.max_bytes:
+            return _split_sentences(text)
+        key = hashlib.sha256(text.encode()).hexdigest()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return list(cached[0])
+        result = _split_sentences(text)
+        immutable = tuple(result)
+        size = sys.getsizeof(key) + sys.getsizeof(immutable) + sum(
+            sys.getsizeof(sentence) for sentence in immutable
+        )
+        if size > self.max_bytes:
+            return result
+        with self._lock:
+            # Another caller may have completed the same split meanwhile.
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return result
+            while self._cache and (
+                len(self._cache) >= self.max_entries or self._bytes + size > self.max_bytes
+            ):
+                _, (_, evicted_size) = self._cache.popitem(last=False)
+                self._bytes -= evicted_size
+            self._cache[key] = (immutable, size)
+            self._bytes += size
+        return result
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"entries": len(self._cache), "retained_bytes": self._bytes,
+                    "max_entries": self.max_entries, "max_bytes": self.max_bytes}
+
+
+_sentence_split_cache = _SentenceSplitCache()
 
 
 def _split_sentences_cached(text: str) -> list[str]:
-    """Split text into sentences with LRU caching."""
-    cache_key = hashlib.md5(text.encode()).hexdigest()
-    cached = _sentence_split_cache.get(cache_key)
-    if cached is not None:
-        _sentence_split_cache.move_to_end(cache_key)
-        return cached
-
-    result = _split_sentences(text)
-
-    # Cache result (LRU — evict oldest when full)
-    if len(_sentence_split_cache) >= _SENTENCE_SPLIT_CACHE_MAX:
-        _sentence_split_cache.pop(next(iter(_sentence_split_cache)))
-    _sentence_split_cache[cache_key] = result
-
-    return result
-
-
-_NL_TO_SPACE = re.compile(r"\n+")
+    """Split sentences with bounded, thread-safe caching."""
+    return _sentence_split_cache.split(text)
 
 
 def _split_sentences(text: str) -> list[str]:
-    """Split text into sentences, handling common abbreviations."""
-    if not text or not text.strip():
-        return []
-
-    # First, handle newlines as sentence boundaries (replace with single space)
-    text = _NL_TO_SPACE.sub(" ", text)
-
-    # Split on sentence-ending punctuation followed by whitespace + uppercase.
-    # The lookbehind keeps the period attached to the preceding sentence.
-    parts = _SENTENCE_SPLIT.split(text)
-
-    # Clean up: strip whitespace, drop empty strings, and normalise trailing
-    # punctuation so we don't get double periods when joining.
-    sentences = []
-    for p in parts:
-        p = p.strip()
-        if not p:
-            continue
-        # Remove trailing periods/exclamation/question marks that the regex
-        # kept attached — we'll add a single period back when joining.
-        p = p.rstrip(".!? ")
-        if p:
-            sentences.append(p)
-
-    # Merge very short fragments (< 3 words) into the previous sentence
-    merged: list[str] = []
-    for s in sentences:
-        if len(s.split()) < 3 and merged:
-            merged[-1] += " " + s
-        else:
-            merged.append(s)
-
-    # Add trailing punctuation back (last sentence gets a period)
-    for i in range(len(merged) - 1):
-        merged[i] += "."
-    if merged:
-        merged[-1] += "."
-
-    return merged
+    """Split Unicode sentence/line boundaries without rewriting evidence."""
+    sentences: list[str] = []
+    for line in text.splitlines():
+        start = 0
+        for boundary in _SENTENCE_BOUNDARY.finditer(line):
+            western = boundary.group("western") is not None
+            end = boundary.end("wclose" if western else "cclose")
+            if western:
+                following = line[boundary.end():boundary.end() + 1]
+                if not following or not (following.isupper() or following in _SENTENCE_OPENERS):
+                    continue
+                # Limit this abbreviation lookback; repeated abbreviations
+                # must not cause quadratic prefix copies on long lines.
+                tail = line[max(start, end - 32):end].rstrip('"\'”’»）)]」』】》〉')  # noqa: RUF001 — intentional Unicode sentence punctuation
+                words = tail.rsplit(None, 1)
+                if words and words[-1].rstrip(".") in _ABBREVS:
+                    continue
+            sentence = line[start:end].strip()
+            if sentence:
+                sentences.append(sentence)
+            start = boundary.end()
+        remainder = line[start:].strip()
+        if remainder:
+            sentences.append(remainder)
+    return sentences
 
 
 # ---------------------------------------------------------------------------
@@ -146,36 +170,20 @@ _STOPWORDS = frozenset(
     }
 )
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
-
-# IDF score cache keyed by frozenset of unique words (avoids recomputing IDF)
-_idf_cache: dict[frozenset[str], dict[str, float]] = {}
-_IDF_CACHE_MAX = 128
-
-
 def _tokenize(sentence: str) -> list[str]:
     """Extract lowercased words from a sentence."""
-    return _WORD_RE.findall(sentence.lower())
+    return lexical_terms(sentence)
 
 
 def _compute_idf_fast(
     n_sentences: int,
     all_tokenized: list[list[str]],
 ) -> dict[str, float]:
-    """Compute IDF scores using cached vocabulary.
+    """Compute IDF from this document's sentence frequencies.
 
-    Pre-computes IDF for all words in the document to avoid repeated
-    lookups during scoring. Uses a frozenset key for caching.
+    Vocabulary alone cannot identify IDF: documents with the same words can
+    distribute those words across sentences differently.
     """
-    # Create cache key from unique words
-    unique_words: frozenset[str] = frozenset()
-    for tokens in all_tokenized:
-        unique_words = unique_words | set(tokens)
-
-    cached = _idf_cache.get(unique_words)
-    if cached is not None:
-        return cached
-
     # Compute document frequency
     doc_freq: Counter = Counter()
     for tokens in all_tokenized:
@@ -190,11 +198,6 @@ def _compute_idf_fast(
             idf[w] = 0.0
         else:
             idf[w] = math.log((n_sentences + 1) / (df + 1)) + 1  # smoothing
-
-    # Cache result (LRU — evict oldest when full)
-    if len(_idf_cache) >= _IDF_CACHE_MAX:
-        _idf_cache.pop(next(iter(_idf_cache)))
-    _idf_cache[unique_words] = idf
 
     return idf
 
@@ -214,7 +217,7 @@ def _score_sentences(
     # Tokenize all sentences
     tokenized = [_tokenize(s) for s in sentences]
 
-    # Compute IDF once for the entire document (cached)
+    # Compute IDF once for the entire document
     idf = _compute_idf_fast(n, tokenized)
 
     # Pre-compute position bonus factor (same for all sentences in first 25%)
@@ -252,19 +255,86 @@ def _score_sentences(
     return [(s, i) for i, s in enumerate(scores)]
 
 
+def _select_mmr(
+    sentences: list[str], scored: list[tuple[float, int]], protected: set[int], k: int,
+) -> set[int]:
+    """Bounded lexical MMR: 256 candidates, 64 anchors, 64 greedy choices.
+
+    Uses normalized TF-IDF salience minus a Jaccard redundancy penalty, following
+    the relevance/novelty tradeoff in Carbonell & Goldstein (SIGIR 1998). This is
+    lexical reranking, not embedding similarity or a duplicate-equivalence test.
+    Remaining slots use TF-IDF order; query-protected evidence is never removed.
+    """
+    selected = set(protected)
+    if len(selected) >= k:
+        return selected
+    pool = [index for _, index in scored if index not in selected][:256]
+    anchors = [index for _, index in scored if index in selected][:64]
+    features = {
+        index: set(_tokenize(sentences[index])) - (_STOPWORDS - {"no", "not"})
+        for index in {*pool, *anchors}
+    }
+    maximum = max((score for score, _ in scored), default=1.0) or 1.0
+    salience = {index: score / maximum for score, index in scored}
+    redundancy = dict.fromkeys(pool, 0.0)
+
+    def update(anchor: int) -> None:
+        terms = features[anchor]
+        for index in pool:
+            if index in selected:
+                continue
+            other = features[index]
+            intersection = len(terms & other)
+            union = len(terms) + len(other) - intersection
+            similarity = intersection / union if union else 0.0
+            redundancy[index] = max(redundancy[index], similarity)
+
+    for anchor in anchors:
+        update(anchor)
+    for _ in range(min(64, max(0, k - len(selected)), len(pool))):
+        candidates = [index for index in pool if index not in selected]
+        if not candidates:
+            break
+        chosen = max(candidates, key=lambda index: (
+            0.7 * salience[index] - 0.3 * redundancy[index], salience[index], -index,
+        ))
+        selected.add(chosen)
+        update(chosen)
+    for _, index in scored:
+        if len(selected) >= k:
+            break
+        selected.add(index)
+    return selected
+
+
 class TextCompressor:
     """Sentence-level text compression with TF-IDF ranking.
 
-    For short content (< 5 sentences) falls back to lossless whitespace
+    For content below ``min_sentences``, falls back to whitespace
     normalisation only — summarising tiny documents throws away too much.
+    ``keep_ratio`` applies across the entire document. An optional explicit
+    ``max_sentences`` cap can limit selection; matching query evidence remains
+    protected even when it exceeds that cap.
     """
 
     def __init__(
         self,
         keep_ratio: float = 0.5,
         min_sentences: int = 3,
-        max_sentences: int = 50,
+        max_sentences: int | None = None,
+        selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
+        if not 0.0 < keep_ratio <= 1.0:
+            raise ValueError("keep_ratio must be in (0, 1]")
+        if not isinstance(min_sentences, int) or isinstance(min_sentences, bool) or min_sentences <= 0:
+            raise ValueError("min_sentences must be a positive integer")
+        if max_sentences is not None and (
+            not isinstance(max_sentences, int) or isinstance(max_sentences, bool) or max_sentences <= 0
+        ):
+            raise ValueError("max_sentences must be a positive integer or None")
+        if selection_strategy not in {"tfidf", "mmr"}:
+            raise ValueError("selection_strategy must be tfidf or mmr")
+        self.selection_strategy = selection_strategy
         self.keep_ratio = keep_ratio
         self.min_sentences = min_sentences
         self.max_sentences = max_sentences
@@ -274,13 +344,18 @@ class TextCompressor:
         content: str,
         source_hint: str = "text",
         model: str = "gpt-4o",
+        query_terms: set[str] | None = None,
     ) -> CompressOutput:
         """Compress text via sentence-level TF-IDF ranking.
 
         Returns the original text unchanged if there are fewer than
         ``min_sentences`` sentences (nothing to summarise).
         """
-        # Lossless whitespace normalisation (3 fast C-optimized passes)
+        if self.keep_ratio == 1.0 and self.max_sentences is None:
+            tokens = count_tokens(content, model)
+            return CompressOutput(content, tokens, tokens, "text_compressor")
+
+        # Presentation whitespace normalisation (3 fast C-optimized passes)
         collapsed = _WS_NORM.sub(" ", content)
         collapsed = _NL_TRIPLE.sub("\n\n", collapsed)
         collapsed = _WS_NL.sub("\n", collapsed)
@@ -306,31 +381,58 @@ class TextCompressor:
         scored.sort(key=lambda x: x[0], reverse=True)
 
         # How many to keep
-        k = max(self.min_sentences, min(int(n * self.keep_ratio), self.max_sentences))
+        k = max(self.min_sentences, int(n * self.keep_ratio))
+        if self.max_sentences is not None:
+            k = min(k, self.max_sentences)
+        k = min(k, n)
 
-        # Top-K indices
-        keep_indices = {idx for _, idx in scored[:k]}
+        # Query evidence is a retention constraint, not just a ranking bonus.
+        # Keep matching sentences even when they exceed the nominal budget.
+        # Prefer query terms that distinguish records in this document. A
+        # shared field name ("checksum") must not pin every record when the
+        # query also names a specific batch. If no term distinguishes records,
+        # conservatively retain all matches to the broad query.
+        evidence_terms = distinguishing_query_terms(sentences, query_terms or set())
+        relevant = {
+            i for i, sentence in enumerate(sentences)
+            if query_relevance(sentence, evidence_terms) > 0
+        }
+        if self.selection_strategy == "mmr":
+            keep_indices = _select_mmr(sentences, scored, relevant, k)
+        else:
+            keep_indices = set(relevant)
+            for _, idx in scored:
+                if len(keep_indices) >= k:
+                    break
+                keep_indices.add(idx)
 
-        # Build output: keep top sentences in original order, add summary for omitted
+        # Mark each gap where it occurred. A single trailing summary makes
+        # unrelated surviving passages appear adjacent in the source.
         output_parts: list[str] = []
         omitted_count = 0
-        for i, s in enumerate(sentences):
+        for i, sentence in enumerate(sentences):
             if i in keep_indices:
-                output_parts.append(s)
+                if omitted_count:
+                    output_parts.append(_COMPRESS_SUMMARY.format(n=omitted_count))
+                    omitted_count = 0
+                output_parts.append(sentence)
             else:
                 omitted_count += 1
-
-        if omitted_count > 0:
+        if omitted_count:
             output_parts.append(_COMPRESS_SUMMARY.format(n=omitted_count))
 
-        compressed = " ".join(output_parts)
+        compressed = "\n".join(output_parts)
 
         tokens_before = count_tokens(content, model)
         tokens_after = count_tokens(compressed, model)
+        if tokens_after >= tokens_before:
+            compressed = content
+            tokens_after = tokens_before
 
         return CompressOutput(
             compressed=compressed,
             original_token_count=tokens_before,
             compressed_token_count=tokens_after,
             strategy="text_compressor",
+            metadata={"selection_strategy": self.selection_strategy},
         )

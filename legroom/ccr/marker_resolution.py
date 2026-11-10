@@ -7,7 +7,7 @@ from typing import Any
 
 _CCR_PATTERNS = [
     # Pattern 1: [N items compressed. hash=abc123]
-    re.compile(r"\[(\d+) items? compressed\. hash=([a-f0-9]+)\]"),
+    re.compile(r"\[(?:\d+) items? compressed\. hash=([a-f0-9]+)\]"),
     # Pattern 2: <<ccr:abc123>>
     re.compile(r"<<ccr:([a-f0-9]+)>>"),
     # Pattern 3: read-lifecycle marker
@@ -17,13 +17,12 @@ _CCR_PATTERNS = [
 
 def parse_markers(text: str) -> list[str]:
     """Extract CCR hash keys from text."""
-    hashes = []
-    for pattern in _CCR_PATTERNS:
-        for match in pattern.finditer(text):
-            hash_key = match.group(1)
-            if hash_key:
-                hashes.append(hash_key)
-    return list(set(hashes))
+    matches = sorted(
+        (match.start(), match.group(1))
+        for pattern in _CCR_PATTERNS for match in pattern.finditer(text)
+    )
+    return list(dict.fromkeys(hash_key for _, hash_key in matches))
+
 
 
 def resolve_marker(

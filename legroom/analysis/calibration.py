@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -47,13 +48,24 @@ class CompressionOutcome:
     content_type: str
     ratio: float
     success: bool
-    quality_score: float
+    quality_score: float | None = None
     timestamp: float = field(default_factory=lambda: _now())
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if isinstance(self.ratio, bool) or not isinstance(self.ratio, (int, float)) or not math.isfinite(self.ratio) or self.ratio < 0:
+            raise ValueError("ratio must be a finite non-negative number")
+        if not isinstance(self.success, bool):
+            raise ValueError("success must be boolean")
+        if self.quality_score is not None and (
+            isinstance(self.quality_score, bool) or not isinstance(self.quality_score, (int, float))
+            or not math.isfinite(self.quality_score) or not 0 <= self.quality_score <= 1
+        ):
+            raise ValueError("quality_score must be None or a finite number in [0, 1]")
+
     @property
     def tokens_saved(self) -> float:
-        return (1.0 - self.ratio) * 100 if self.ratio > 0 else 0
+        return (1.0 - self.ratio) * 100
 
 
 def _now() -> float:
@@ -69,18 +81,22 @@ class CalibrationStats:
     content_type: str
     sample_count: int = 0
     avg_ratio: float = 1.0
-    avg_quality: float = 1.0
+    avg_quality: float | None = None
+    quality_sample_count: int = 0
+    quality_confidence: float = 0.0
     success_rate: float = 1.0
     avg_tokens_saved: float = 0.0
     confidence: float = 0.0  # 0.0 (uninformed) to 1.0 (well-established)
 
     @property
-    def recommended_aggressiveness(self) -> float:
+    def recommended_aggressiveness(self) -> float | None:
         """Recommended aggressiveness factor (0.0 = no compression, 1.0 = full).
 
         Derived from success_rate * avg_quality.
         """
-        return self.success_rate * self.avg_quality * self.confidence
+        if self.avg_quality is None:
+            return None
+        return self.success_rate * self.avg_quality * self.quality_confidence
 
 
 class CompressionCalibration:
@@ -106,6 +122,10 @@ class CompressionCalibration:
             decay_factor: Exponential decay factor for older outcomes.
             output_path: Optional path to save calibration state to disk.
         """
+        if window_size < 1 or not 1 <= min_samples_for_confidence <= window_size:
+            raise ValueError("calibration window must contain the positive minimum sample count")
+        if not 0 < decay_factor <= 1:
+            raise ValueError("decay_factor must be in (0, 1]")
         self.window_size = window_size
         self.min_samples = min_samples_for_confidence
         self.decay_factor = decay_factor
@@ -132,7 +152,7 @@ class CompressionCalibration:
         content_type: str,
         ratio: float,
         success: bool = True,
-        quality_score: float = 1.0,
+        quality_score: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Record a compression outcome.
@@ -142,7 +162,7 @@ class CompressionCalibration:
             content_type: Type of content compressed (e.g., "json").
             ratio: Compression ratio (0.0 = fully compressed, 1.0 = no change).
             success: Whether the compression was successful.
-            quality_score: Quality score of the compressed output (0.0-1.0).
+            quality_score: Observed output quality (0.0-1.0), or None when unmeasured.
             metadata: Optional additional context.
         """
         outcome = CompressionOutcome(
@@ -165,7 +185,7 @@ class CompressionCalibration:
         content_type: str,
         ratio: float,
         success: bool = True,
-        quality_score: float = 1.0,
+        quality_score: float | None = None,
     ) -> None:
         """Record outcome from a CompressResult object.
 
@@ -197,41 +217,34 @@ class CompressionCalibration:
         with self._lock:
             outcomes = list(self._outcomes.get(key, []))
 
+        return self._aggregate(outcomes, strategy, content_type)
+
+    def _aggregate(
+        self, outcomes: list[CompressionOutcome], strategy: str, content_type: str,
+    ) -> CalibrationStats:
         if not outcomes:
-            return CalibrationStats(
-                strategy=strategy,
-                content_type=content_type,
-                confidence=0.0,
-            )
-
-        # Apply decay weights
-        total_weight = 0.0
-        weighted_ratio = 0.0
-        weighted_quality = 0.0
-        success_count = 0
-
-        n = len(outcomes)
-        for i, outcome in enumerate(outcomes):
-            # Older outcomes have less weight
-            weight = self.decay_factor ** (n - 1 - i)
+            return CalibrationStats(strategy=strategy, content_type=content_type)
+        total_weight = quality_weight = weighted_ratio = weighted_quality = 0.0
+        quality_count = 0
+        count = len(outcomes)
+        for index, outcome in enumerate(outcomes):
+            weight = self.decay_factor ** (count - 1 - index)
             total_weight += weight
             weighted_ratio += outcome.ratio * weight
-            weighted_quality += outcome.quality_score * weight
-            if outcome.success:
-                success_count += 1
-
-        sample_count = n
-        confidence = min(1.0, sample_count / self.min_samples)
-
+            if outcome.quality_score is not None:
+                quality_count += 1
+                quality_weight += weight
+                weighted_quality += outcome.quality_score * weight
+        ratio = weighted_ratio / total_weight
         return CalibrationStats(
-            strategy=strategy,
-            content_type=content_type,
-            sample_count=sample_count,
-            avg_ratio=weighted_ratio / total_weight if total_weight > 0 else 1.0,
-            avg_quality=weighted_quality / total_weight if total_weight > 0 else 1.0,
-            success_rate=success_count / sample_count if sample_count > 0 else 1.0,
-            avg_tokens_saved=(1.0 - (weighted_ratio / total_weight if total_weight > 0 else 1.0)) * 100,
-            confidence=confidence,
+            strategy=strategy, content_type=content_type, sample_count=count,
+            avg_ratio=ratio,
+            avg_quality=weighted_quality / quality_weight if quality_weight else None,
+            quality_sample_count=quality_count,
+            quality_confidence=min(1.0, quality_count / self.min_samples),
+            success_rate=sum(outcome.success for outcome in outcomes) / count,
+            avg_tokens_saved=(1.0 - ratio) * 100,
+            confidence=min(1.0, count / self.min_samples),
         )
 
     def get_aggressiveness(
@@ -251,46 +264,17 @@ class CompressionCalibration:
             Aggressiveness factor (0.0 to 1.0).
         """
         stats = self.get_stats(strategy, content_type)
-        if stats.confidence < 0.1:
+        recommendation = stats.recommended_aggressiveness
+        if stats.quality_confidence < 0.1 or recommendation is None:
             return default
-        return stats.recommended_aggressiveness
+        return recommendation
 
     def get_global_stats(self) -> CalibrationStats:
         """Get overall calibration statistics across all strategies."""
         with self._lock:
             outcomes = list(self._global_outcomes)
 
-        if not outcomes:
-            return CalibrationStats(
-                strategy="*",
-                content_type="*",
-                confidence=0.0,
-            )
-
-        n = len(outcomes)
-        total_weight = 0.0
-        weighted_ratio = 0.0
-        weighted_quality = 0.0
-        success_count = 0
-
-        for i, outcome in enumerate(outcomes):
-            weight = self.decay_factor ** (n - 1 - i)
-            total_weight += weight
-            weighted_ratio += outcome.ratio * weight
-            weighted_quality += outcome.quality_score * weight
-            if outcome.success:
-                success_count += 1
-
-        return CalibrationStats(
-            strategy="*",
-            content_type="*",
-            sample_count=n,
-            avg_ratio=weighted_ratio / total_weight if total_weight > 0 else 1.0,
-            avg_quality=weighted_quality / total_weight if total_weight > 0 else 1.0,
-            success_rate=success_count / n,
-            avg_tokens_saved=(1.0 - (weighted_ratio / total_weight if total_weight > 0 else 1.0)) * 100,
-            confidence=min(1.0, n / self.min_samples),
-        )
+        return self._aggregate(outcomes, "*", "*")
 
     def save(self, path: str | Path | None = None) -> None:
         """Save calibration state to disk."""
@@ -301,6 +285,7 @@ class CompressionCalibration:
         try:
             with self._lock:
                 state = {
+                    "schema_version": 2,
                     "outcomes": {
                         k: [
                             {
@@ -340,6 +325,10 @@ class CompressionCalibration:
         """Load calibration state from disk."""
         try:
             state = json.loads(Path(path).read_text())
+            if not isinstance(state, dict) or state.get("schema_version", 1) not in {1, 2}:
+                raise ValueError("unsupported calibration state")
+            if not isinstance(state.get("outcomes", {}), dict):
+                raise ValueError("calibration outcomes must be an object")
 
             with self._lock:
                 for key, outcomes_data in state.get("outcomes", {}).items():
@@ -349,7 +338,7 @@ class CompressionCalibration:
                             content_type=od["content_type"],
                             ratio=od["ratio"],
                             success=od["success"],
-                            quality_score=od["quality_score"],
+                            quality_score=od.get("quality_score") if state.get("schema_version") == 2 else None,
                             timestamp=od.get("timestamp", _now()),
                             metadata=od.get("metadata", {}),
                         )
@@ -361,12 +350,15 @@ class CompressionCalibration:
                         content_type=od["content_type"],
                         ratio=od["ratio"],
                         success=od["success"],
-                        quality_score=od["quality_score"],
+                        quality_score=od.get("quality_score") if state.get("schema_version") == 2 else None,
                         timestamp=od.get("timestamp", _now()),
                         metadata=od.get("metadata", {}),
                     )
                     self._global_outcomes.append(outcome)
 
             logger.debug("Calibration state loaded from %s", path)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, KeyError, TypeError, ValueError):
+            with self._lock:
+                self._outcomes.clear()
+                self._global_outcomes.clear()
             logger.debug("Failed to load calibration state from %s", path)

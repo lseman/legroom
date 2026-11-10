@@ -725,13 +725,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <table>
                     <thead>
                         <tr>
-                            <th>Strategy</th>
-                            <th>Content Type</th>
+                            <th>Phase</th>
                             <th>Samples</th>
-                            <th>Avg Ratio</th>
-                            <th>Avg Quality</th>
                             <th>Success Rate</th>
-                            <th>Aggressiveness</th>
+                            <th>95% Lower Bound</th>
+                            <th>Observed Quality</th>
+                            <th>Quality Samples</th>
+                            <th>State</th>
                         </tr>
                     </thead>
                     <tbody id="calibration-body">
@@ -1108,15 +1108,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             countEl.textContent = calibration.length;
             calibration.forEach(snap => {
                 const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td style="font-weight:600;">${snap.strategy}</td>
-                    <td>${snap.content_type}</td>
-                    <td>${snap.sample_count}</td>
-                    <td>${snap.avg_ratio ? (snap.avg_ratio * 100).toFixed(1) + '%' : '—'}</td>
-                    <td>${snap.avg_quality ? snap.avg_quality.toFixed(2) : '—'}</td>
-                    <td>${snap.success_rate ? (snap.success_rate * 100).toFixed(0) + '%' : '—'}</td>
-                    <td>${snap.recommended_aggressiveness !== undefined ? snap.recommended_aggressiveness.toFixed(2) : '—'}</td>
-                `;
+                const percentage = value => Number.isFinite(value) ? (value * 100).toFixed(1) + '%' : '—';
+                const values = [
+                    snap.phase,
+                    snap.samples,
+                    percentage(snap.success_rate),
+                    percentage(snap.success_lower_bound),
+                    Number.isFinite(snap.mean_quality) ? snap.mean_quality.toFixed(2) : 'Unmeasured',
+                    snap.quality_samples ?? 0,
+                    snap.disabled ? 'Disabled' : 'Enabled',
+                ];
+                values.forEach(value => {
+                    const td = document.createElement('td');
+                    td.textContent = String(value ?? '—');
+                    tr.appendChild(td);
+                });
                 tbody.appendChild(tr);
             });
         }

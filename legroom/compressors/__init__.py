@@ -5,8 +5,8 @@ from .code_compressor import CodeCompressor
 from .compressor_registry import CompressInput, CompressOutput
 from .content_detector import ContentDetector
 from .content_router import CompressionCache, ContentRouter
-from .csv_compressor import CSVCompressor
-from .git_diff_compressor import GitDiffCompressor
+from .csv_compressor import CSVCompressor, expand_table
+from .git_diff_compressor import GitDiffCompressor, expand_diff
 from .html_compressor import HTMLCompressor
 from .json_canonicalizer import JsonCanonicalizer, JsonCanonicalizeResult
 from .kv_cache_fingerprinter import KVCacheFingerprint, KVCacheFingerprinter
@@ -19,7 +19,7 @@ from .recursive_json import route_embedded_json
 from .search_compressor import SearchCompressor
 from .semantic_dedup import SemanticDedup, SemanticDedupResult
 from .sequential_normalizer import SeqNormalizeResult, SequentialNumberNormalizer
-from .smart_crusher import SmartCrusher, SmartCrusherConfig
+from .smart_crusher import SmartCrusher, SmartCrusherConfig, expand_records
 from .text_compressor import TextCompressor
 from .token_boundary_aligner import TokenBoundaryAligner, TokenBoundaryAlignResult
 from .token_normalizer import TokenNormalizationResult, TokenNormalizer
@@ -69,5 +69,8 @@ __all__ = [
     "compact_lossless",
     "compute_optimal_k",
     "count_unique_simhash",
+    "expand_diff",
+    "expand_records",
+    "expand_table",
     "route_embedded_json",
 ]

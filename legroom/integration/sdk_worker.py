@@ -3,7 +3,7 @@
 Protocol v2 — extends the original compression-only worker with:
   - CCR store (compress_with_store, store_retrieve, store_stats)
   - Compression result cache (cache_get)
-  - Phase calibration (calibration_record, calibration_status)
+  - Phase calibration (calibration_record, calibration_status, calibration_reset)
   - Worker observability (worker_stats, worker_history)
 
 All new methods are opt-in via the ``method`` field. The original
@@ -159,6 +159,17 @@ def _build_compression_config(
     construction, then re-applied as ``setattr`` so the pipeline can see
     them (e.g. ``shadow_mode``).
     """
+    unknown = sorted(set(raw_config) - _CONFIG_FIELDS - _SDK_EXTRA_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown compression config field(s): {', '.join(unknown)}")
+    calib_cfg = raw_config.get("calibration")
+    if calib_cfg is not None:
+        if not isinstance(calib_cfg, dict):
+            raise TypeError("config.calibration must be an object")
+        calib = _CalibrationConfig(**calib_cfg)
+        if _ensure_state().calibration.config != calib:
+            _ensure_state().calibration = CalibrationController(calib)
+            _ensure_state().cache.clear()
     known = {k: v for k, v in raw_config.items() if k in _CONFIG_FIELDS}
     cfg = CompressConfig(**known)
 
@@ -169,16 +180,7 @@ def _build_compression_config(
     if isinstance(disabled, list):
         cfg.disabled_phases = tuple(disabled)
 
-    return cfg
-
-
-def _build_compression_config_with_store(
-    raw_config: dict[str, Any],
-    store: CompressionStore,
-) -> CompressConfig:
-    cfg = _build_compression_config(raw_config)
-    # Ensure CCR is enabled when a store is provided.
-    cfg.ccr_enabled = True
+    cfg.disabled_phases = tuple(sorted(set(cfg.disabled_phases) | set(_ensure_state().calibration.disabled_phases)))
     return cfg
 
 
@@ -187,7 +189,10 @@ def _compression_cache_policy(raw_config: dict[str, Any], *, store_id: str | Non
     compression_config = {
         key: value for key, value in raw_config.items() if key not in {"shadow_mode", "calibration"}
     }
-    policy: dict[str, Any] = {"version": 2, "config": compression_config}
+    policy: dict[str, Any] = {
+        "version": 3, "config": compression_config,
+        "calibration_disabled_phases": _ensure_state().calibration.disabled_phases,
+    }
     if store_id is not None:
         policy["store_id"] = store_id
     return json.dumps(policy, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -199,6 +204,7 @@ def _response_for_compress(
     *,
     store: CompressionStore | None = None,
     shadow_mode: bool = False,
+    store_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a v2 compress response with metadata."""
     stats: dict[str, Any] = {
@@ -215,6 +221,8 @@ def _response_for_compress(
     # original in shadow mode.  (They used to live at the top level of
     # the response in v1; v2 moves them into stats.metadata.)
     metadata["messages"] = result.messages
+    if shadow_mode:
+        metadata["shadow_mode"] = True
 
     # CCR hashes
     ccr_hashes = result.metadata.get("ccr_hashes", [])
@@ -236,6 +244,8 @@ def _response_for_compress(
     if store is not None:
         store_stats = store.get_stats()
         metadata["store_stats"] = store_stats
+        if store_id is not None:
+            metadata["store_id"] = store_id
 
     if metadata:
         stats["metadata"] = metadata
@@ -250,7 +260,7 @@ def _response_for_compress(
 # ── Request handlers ─────────────────────────────────────────────────────────
 
 
-def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
+def _handle_compress(request: dict[str, Any], *, store_id: str | None = None) -> dict[str, Any]:
     """Handle a compression request (v1 or v2)."""
     request_id = request.get("id", "")
     messages = request.get("messages")
@@ -270,20 +280,16 @@ def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
     if unknown_sdk:
         raise ValueError(f"unknown compression config field(s): {', '.join(unknown_sdk)}")
 
-    cfg = _build_compression_config(raw_config)
     shadow_mode = raw_config.get("shadow_mode", False)
 
-    # Calibration config
-    calib_cfg = raw_config.get("calibration")
-    if isinstance(calib_cfg, dict):
-        calib = _CalibrationConfig(**calib_cfg)
-        _ensure_state().calibration = CalibrationController(calib)
-
+    cfg = _build_compression_config(raw_config)
     # CCR store
     store: CompressionStore | None = None
-    if cfg.ccr_enabled:
-        store = _ensure_state()._store("_default")
-        cfg.ccr_enabled = True  # ensure it stays True
+    if store_id is not None:
+        cfg.ccr_enabled = True
+    active_store_id = (store_id or "_default") if cfg.ccr_enabled else None
+    if active_store_id is not None:
+        store = _ensure_state()._store(active_store_id)
 
     # Compression result cache — check for hit first
     cache = _ensure_state().cache
@@ -292,9 +298,14 @@ def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
         model=model,
         mode="token",
         messages=messages,
-        policy=_compression_cache_policy(raw_config),
+        policy=_compression_cache_policy(raw_config, store_id=active_store_id),
     )
     cached = cache.get(cache_key)
+    if cached is not None and cached.ccr_hashes and (
+        store is None or not store.contains_all(cached.ccr_hashes)
+    ):
+        cache.discard(cache_key)
+        cached = None
 
     if cached is not None and not shadow_mode:
         metadata: dict[str, Any] = {}
@@ -314,10 +325,12 @@ def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
             messages_before=len(messages),
             result=cached_result,
         )
-        return _response_for_compress(request_id, cached_result, store=store)
+        return _response_for_compress(request_id, cached_result, store=store, store_id=active_store_id)
 
     # Run compression
-    result = compress(messages, model=model, config=cfg)
+    # Shadow evaluation must not evict originals backing live retrieval markers.
+    candidate_store = CompressionStore() if shadow_mode and store is not None else store
+    result = compress(messages, model=model, config=cfg, compression_store=candidate_store)
 
     # Shadow mode: return originals but still compute stats
     if shadow_mode:
@@ -328,7 +341,7 @@ def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
             tokens_saved=result.tokens_saved,
             transforms_applied=result.transforms_applied,
             warnings=result.warnings,
-            metadata=result.metadata,
+            metadata={key: value for key, value in result.metadata.items() if key != "ccr_hashes"},
         )
 
     # Cache the result
@@ -357,68 +370,16 @@ def _handle_compress(request: dict[str, Any]) -> dict[str, Any]:
         result=result,
     )
 
-    return _response_for_compress(request_id, result, store=store, shadow_mode=shadow_mode)
+    return _response_for_compress(request_id, result, store=store, shadow_mode=shadow_mode, store_id=active_store_id)
 
 
 def _handle_compress_with_store(request: dict[str, Any]) -> dict[str, Any]:
     """Handle compress with a named CCR store."""
-    request_id = request.get("id", "")
     store_id = request.get("store_id")
     if not isinstance(store_id, str) or not store_id:
         raise ValueError("request.store_id must be a non-empty string")
 
-    messages = request.get("messages")
-    if not isinstance(messages, list) or not all(isinstance(item, dict) for item in messages):
-        raise ValueError("request.messages must be an array of objects")
-
-    model = request.get("model", "gpt-4o")
-    if not isinstance(model, str) or not model:
-        raise ValueError("request.model must be a non-empty string")
-
-    raw_config = request.get("config", {})
-    if not isinstance(raw_config, dict):
-        raise TypeError("request.config must be an object")
-
-    cfg = _build_compression_config(raw_config)
-    store = _ensure_state()._store(store_id)
-    cfg = _build_compression_config_with_store(raw_config, store)
-
-    result = compress(messages, model=model, config=cfg, compression_store=store)
-
-    # Cache the result
-    cache = _ensure_state().cache
-    cache_key = cache.key(
-        protocol="sdk",
-        model=model,
-        mode="token",
-        messages=messages,
-        policy=_compression_cache_policy(raw_config, store_id=store_id),
-    )
-    cache.put(
-        cache_key,
-        CachedCompression(
-            messages=result.messages,
-            tokens_before=result.tokens_before,
-            tokens_after=result.tokens_after,
-            transforms=list(result.transforms_applied),
-            ccr_hashes=tuple(result.metadata.get("ccr_hashes", [])),
-        ),
-    )
-
-    # Record calibration data
-    phase_reports = result.metadata.get("phase_reports", [])
-    if phase_reports:
-        _ensure_state().calibration.record_reports(phase_reports)
-
-    # Record request event
-    _ensure_state().record_request(
-        request_id=request_id,
-        model=model,
-        messages_before=len(messages),
-        result=result,
-    )
-
-    return _response_for_compress(request_id, result, store=store, shadow_mode=False)
+    return _handle_compress(request, store_id=store_id)
 
 
 def _handle_store_retrieve(request: dict[str, Any]) -> dict[str, Any]:
@@ -512,6 +473,16 @@ def _handle_calibration_record(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _handle_calibration_reset(request: dict[str, Any]) -> dict[str, Any]:
+    """Explicitly clear phase evidence and force fresh compression candidates."""
+    phase = request.get("phase")
+    if phase is not None and (not isinstance(phase, str) or not phase.strip()):
+        raise ValueError("request.phase must be a non-empty string or null")
+    _ensure_state().calibration.reset(phase)
+    _ensure_state().cache.clear()
+    return _handle_calibration_status(request)
+
+
 def _handle_calibration_status(request: dict[str, Any]) -> dict[str, Any]:
     """Query current calibration state."""
     request_id = request.get("id", "")
@@ -592,6 +563,7 @@ _METHOD_HANDLERS: dict[str, Any] = {
     "cache_get": _handle_cache_get,
     "calibration_record": _handle_calibration_record,
     "calibration_status": _handle_calibration_status,
+    "calibration_reset": _handle_calibration_reset,
     "worker_stats": _handle_worker_stats,
     "worker_history": _handle_worker_history,
 }

@@ -1,0 +1,44 @@
+{
+  "description": "Preserve the association of an order, payment reference, amount, and timestamp while summarizing other orders.",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Answer payment questions only from the checkout logs. Keep order and payment associations exact."
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "logs_1",
+          "type": "function",
+          "function": {
+            "name": "checkout_logs",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "logs_1",
+      "content": "2026-08-21T09:00:00Z INFO [checkout] payment accepted order_id=ord_0 payment_ref=pay_700 amount=80\n2026-08-21T09:00:01Z INFO [checkout] payment accepted order_id=ord_1 payment_ref=pay_701 amount=81\n2026-08-21T09:00:02Z INFO [checkout] payment accepted order_id=ord_2 payment_ref=pay_702 amount=82\n2026-08-21T09:00:03Z INFO [checkout] payment accepted order_id=ord_3 payment_ref=pay_703 amount=83\n2026-08-21T09:00:04Z INFO [checkout] payment accepted order_id=ord_4 payment_ref=pay_704 amount=84\n2026-08-21T09:00:05Z INFO [checkout] payment accepted order_id=ord_5 payment_ref=pay_705 amount=85\n2026-08-21T09:00:06Z INFO [checkout] payment accepted order_id=ord_6 payment_ref=pay_706 amount=86\n2026-08-21T09:00:07Z INFO [checkout] payment accepted order_id=ord_7 payment_ref=pay_707 amount=87\n2026-08-21T09:00:08Z INFO [checkout] payment accepted order_id=ord_8 payment_ref=pay_708 amount=88\n2026-08-21T09:00:09Z INFO [checkout] payment accepted order_id=ord_9 payment_ref=pay_709 amount=89\n2026-08-21T09:00:10Z INFO [checkout] payment accepted order_id=ord_10 payment_ref=pay_710 amount=90\n2026-08-21T09:00:11Z INFO [checkout] payment accepted order_id=ord_11 payment_ref=pay_711 amount=91\n2026-08-21T09:00:12Z INFO [checkout] payment accepted order_id=ord_12 payment_ref=pay_712 amount=92\n2026-08-21T09:00:13Z INFO [checkout] payment accepted order_id=ord_13 payment_ref=pay_713 amount=93\n2026-08-21T09:00:14Z INFO [checkout] payment accepted order_id=ord_14 payment_ref=pay_714 amount=94\n2026-08-21T09:00:15Z INFO [checkout] payment accepted order_id=ord_15 payment_ref=pay_715 amount=95\n2026-08-21T09:00:16Z INFO [checkout] payment accepted order_id=ord_16 payment_ref=pay_716 amount=96\n2026-08-21T09:00:17Z INFO [checkout] payment accepted order_id=ord_17 payment_ref=pay_717 amount=97\n2026-08-21T09:00:18Z INFO [checkout] payment accepted order_id=ord_18 payment_ref=pay_718 amount=98\n2026-08-21T09:00:19Z INFO [checkout] payment accepted order_id=ord_19 payment_ref=pay_719 amount=99\n2026-08-21T09:00:20Z INFO [checkout] payment accepted order_id=ord_20 payment_ref=pay_720 amount=100\n2026-08-21T09:00:21Z INFO [checkout] payment accepted order_id=ord_21 payment_ref=pay_721 amount=101\n2026-08-21T09:00:22Z INFO [checkout] payment accepted order_id=ord_22 payment_ref=pay_722 amount=102\n2026-08-21T09:00:23Z INFO [checkout] payment accepted order_id=ord_23 payment_ref=pay_723 amount=103\n2026-08-21T09:00:24Z INFO [checkout] payment accepted order_id=ord_24 payment_ref=pay_724 amount=104\n2026-08-21T09:00:25Z INFO [checkout] payment accepted order_id=ord_25 payment_ref=pay_725 amount=105\n2026-08-21T09:00:26Z INFO [checkout] payment accepted order_id=ord_26 payment_ref=pay_726 amount=106\n2026-08-21T09:00:27Z INFO [checkout] payment accepted order_id=ord_27 payment_ref=pay_727 amount=107\n2026-08-21T09:00:28Z INFO [checkout] payment accepted order_id=ord_28 payment_ref=pay_728 amount=108\n2026-08-21T09:00:29Z INFO [checkout] payment accepted order_id=ord_29 payment_ref=pay_729 amount=109\n2026-08-21T09:00:30Z INFO [checkout] payment accepted order_id=ord_30 payment_ref=pay_730 amount=110\n2026-08-21T09:00:31Z INFO [checkout] payment accepted order_id=ord_31 payment_ref=pay_731 amount=111\n2026-08-21T09:00:32Z INFO [checkout] payment accepted order_id=ord_32 payment_ref=pay_732 amount=112\n2026-08-21T09:00:33Z INFO [checkout] payment accepted order_id=ord_33 payment_ref=pay_733 amount=113\n2026-08-21T09:00:34Z INFO [checkout] payment accepted order_id=ord_34 payment_ref=pay_734 amount=114\n2026-08-21T09:00:35Z INFO [checkout] payment accepted order_id=ord_35 payment_ref=pay_735 amount=115\n2026-08-21T09:00:36Z INFO [checkout] payment accepted order_id=ord_36 payment_ref=pay_736 amount=116\n2026-08-21T09:00:37Z INFO [checkout] payment accepted order_id=ord_37 payment_ref=pay_737 amount=117\n2026-08-21T09:00:38Z INFO [checkout] payment accepted order_id=ord_38 payment_ref=pay_738 amount=118\n2026-08-21T09:00:39Z INFO [checkout] payment accepted order_id=ord_39 payment_ref=pay_739 amount=119"
+    },
+    {
+      "role": "assistant",
+      "content": "Checkout payment logs are available."
+    },
+    {
+      "role": "user",
+      "content": "Keep them available for follow-up questions."
+    },
+    {
+      "role": "assistant",
+      "content": "Ready to inspect individual payments."
+    },
+    {
+      "role": "user",
+      "content": "What payment_ref, amount, and timestamp belong to ord_19?"
+    }
+  ]
+}

@@ -107,6 +107,7 @@ class ReadLifecycleResult:
     transforms_applied: list[str] = field(default_factory=list)
     ccr_hashes: list[str] = field(default_factory=list)
     fresh_tool_call_ids: set[str] = field(default_factory=set)
+    warnings: tuple[str, ...] = ()
 
 
 def classify_reads(
@@ -397,6 +398,7 @@ def _apply_lifecycle(
     result_messages: list[dict[str, Any]] = []
     transforms: list[str] = []
     ccr_hashes: list[str] = []
+    originals: dict[str, str] = {}
     bytes_before = 0
     bytes_after = 0
     counts = {ReadState.FRESH: 0, ReadState.STALE: 0, ReadState.SUPERSEDED: 0}
@@ -423,6 +425,7 @@ def _apply_lifecycle(
                     )
                     if ccr_hash:
                         ccr_hashes.append(ccr_hash)
+                        originals[ccr_hash] = content
                     bytes_before += len(content.encode("utf-8"))
                     bytes_after += len(marker.encode("utf-8"))
                     continue
@@ -430,13 +433,27 @@ def _apply_lifecycle(
         # Anthropic format: content blocks list
         if isinstance(content, list):
             new_blocks, block_replaced = _process_anthropic_blocks(
-                content, replacements, transforms, ccr_hashes, config, store
+                content, replacements, transforms, ccr_hashes, config, store, originals
             )
             if block_replaced:
                 result_messages.append({**msg, "content": new_blocks})
                 continue
 
         result_messages.append(msg)
+
+    if store is not None and originals:
+        try:
+            retrievable = all(store.retrieve(key) == original for key, original in originals.items())
+        except Exception:  # noqa: BLE001 - custom storage adapters define their own errors
+            retrievable = False
+        if not retrievable:
+            return ReadLifecycleResult(
+                messages=messages, reads_total=len(classifications),
+                reads_stale=counts[ReadState.STALE], reads_superseded=counts[ReadState.SUPERSEDED],
+                reads_fresh=counts[ReadState.FRESH],
+                fresh_tool_call_ids={c.tool_call_id for c in classifications if c.state == ReadState.FRESH},
+                warnings=("read_lifecycle: originals retained because retrieval could not be verified",),
+            )
 
     return ReadLifecycleResult(
         messages=result_messages,
@@ -459,6 +476,7 @@ def _process_anthropic_blocks(
     ccr_hashes: list[str],
     config: ReadLifecycleConfig,
     store: Any | None,
+    originals: dict[str, str],
 ) -> tuple[list[Any], bool]:
     """Process Anthropic-format content blocks for lifecycle replacement."""
     new_blocks = []
@@ -484,6 +502,7 @@ def _process_anthropic_blocks(
                 )
                 if ccr_hash:
                     ccr_hashes.append(ccr_hash)
+                    originals[ccr_hash] = tool_content
                 any_replaced = True
                 continue
 
@@ -508,7 +527,7 @@ def _replace_content(
     # Best-effort CCR persistence. Hash length must match CompressionStore's
     # own default (16 chars) so the key quoted to the model always matches
     # the key actually stored, whether or not a store is wired in.
-    ccr_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
+    ccr_hash: str | None = hashlib.sha256(content.encode()).hexdigest()[:16]
     if store is not None:
         try:
             ccr_hash = store.store(
@@ -519,23 +538,26 @@ def _replace_content(
                 compression_strategy=f"read_lifecycle:{classification.state.value}",
                 explicit_hash=ccr_hash,
             )
+            if not isinstance(ccr_hash, str) or not ccr_hash or any(ch not in "0123456789abcdef" for ch in ccr_hash):
+                raise ValueError("retrieval stores must return a non-empty lowercase hexadecimal hash")
         except Exception as exc:  # noqa: BLE001 - storage adapters may raise custom errors
             logger.warning("CCR storage failed; preserving original read content: %s", exc)
             return False, content, None
 
+    if store is None:
+        ccr_hash = None
+    retrieval = f" Retrieve original: hash={ccr_hash}" if ccr_hash else ""
     file_display = classification.file_path or "unknown"
 
     if classification.state == ReadState.STALE:
         marker = (
             f"[Read content stale: {file_display} was modified after this read — "
-            f"re-read for current content. "
-            f"Retrieve original: hash={ccr_hash}]"
+            f"re-read for current content.{retrieval}]"
         )
     else:
         marker = (
             f"[Read content superseded: {file_display} was re-read later — "
-            f"re-read if needed. "
-            f"Retrieve original: hash={ccr_hash}]"
+            f"re-read if needed.{retrieval}]"
         )
 
     return True, marker, ccr_hash

@@ -6,9 +6,10 @@ import hashlib
 import json
 import logging
 from collections import OrderedDict
-from typing import Any
+from dataclasses import asdict
+from threading import RLock
+from typing import Any, Literal
 
-from ..analysis.tokenizer import count_tokens
 from .code_compressor import CodeCompressor
 from .compressor_registry import CompressOutput
 from .content_detector import ContentDetector
@@ -28,30 +29,57 @@ logger = logging.getLogger(__name__)
 
 
 class CompressionCache:
-    """LRU cache for compressed content.
+    """Thread-safe LRU bounded by entries and UTF-8 key/value payload bytes.
 
-    Increased to 512 for proxy mode where tool outputs repeat frequently.
+    Python container overhead is additional to the payload limit. Oversized
+    values bypass admission rather than evicting every useful smaller entry.
+    Zero capacity disables storage.
     """
 
-    def __init__(self, max_size: int = 512) -> None:
+    def __init__(self, max_size: int = 512, max_bytes: int = 16 * 1024 * 1024) -> None:
+        if max_size < 0 or max_bytes < 0:
+            raise ValueError("cache capacities must be nonnegative")
         self._cache: OrderedDict[str, str] = OrderedDict()
         self._max_size = max_size
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._lock = RLock()
+
+    @staticmethod
+    def _size(key: str, value: str) -> int:
+        return len(key.encode("utf-8")) + len(value.encode("utf-8"))
 
     def get(self, key: str) -> str | None:
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
-        return None
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+            return None
 
     def put(self, key: str, value: str) -> None:
-        if key in self._cache:
-            self._cache.move_to_end(key)
-        self._cache[key] = value
-        if len(self._cache) > self._max_size:
-            self._cache.popitem(last=False)
+        size = self._size(key, value)
+        with self._lock:
+            previous = self._cache.pop(key, None)
+            if previous is not None:
+                self._bytes -= self._size(key, previous)
+            if not self._max_size or not self._max_bytes or size > self._max_bytes:
+                return
+            while self._cache and (
+                len(self._cache) >= self._max_size or self._bytes + size > self._max_bytes
+            ):
+                old_key, old_value = self._cache.popitem(last=False)
+                self._bytes -= self._size(old_key, old_value)
+            self._cache[key] = value
+            self._bytes += size
 
     def __len__(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
+
+    @property
+    def payload_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
 
 
 class ContentRouter:
@@ -73,6 +101,9 @@ class ContentRouter:
         llm_model: str = "gpt-4o",
         llm_api_key: str | None = None,
         llm_timeout: float = 30.0,
+        text_keep_ratio: float = 0.5,
+        cache_max_bytes: int = 16 * 1024 * 1024,
+        text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
         self._detector = ContentDetector()
         self._crusher = SmartCrusher(
@@ -85,16 +116,16 @@ class ContentRouter:
         self._log_compressor = LogCompressor()
         self._search_compressor = SearchCompressor()
         self._code_compressor = CodeCompressor()
-        self._text_compressor = TextCompressor()
+        self._text_compressor = TextCompressor(keep_ratio=text_keep_ratio, selection_strategy=text_selection_strategy)
         self._markdown_compressor = MarkdownCompressor()
         self._html_compressor = HTMLCompressor()
         self._csv_compressor = CSVCompressor()
         self._yaml_compressor = YAMLCompressor()
         self._git_diff_compressor = GitDiffCompressor()
-        self._cache = CompressionCache(max_size=cache_size)
+        self._cache = CompressionCache(max_size=cache_size, max_bytes=cache_max_bytes)
 
         # Opt-in, best-effort: missing optional deps or model files just
-        # mean we fall back to the lossless TextCompressor for text content.
+        # mean we fall back to the sentence-ranking TextCompressor for text content.
         self._ml_compressor: MLTextCompressor | None = None
         if ml_compress_enabled:
             try:
@@ -128,9 +159,9 @@ class ContentRouter:
     ) -> CompressOutput | None:
         """Compress content, routing to the best compressor.
 
-        ``query_terms`` biases JSON array compression toward items relevant
+        ``query_terms`` biases JSON arrays and preserves plain-text sentences relevant
         to the current turn (see :mod:`legroom.query_relevance`). When set,
-        the compression cache is bypassed for JSON content since a cached
+        the compression cache is bypassed since a cached
         result from a different query wouldn't reflect the current bias.
 
         Cache check happens before content detection and JSON parsing to
@@ -140,16 +171,15 @@ class ContentRouter:
         # result may have been produced (or would be reused) under a
         # different query's relevance bias. This check happens before
         # content detection and JSON parsing to avoid wasted work.
-        content_hash = hashlib.md5(content.encode()).hexdigest()[:16]
+        content_hash = hashlib.sha256(json.dumps(
+            [content, model, source_hint], ensure_ascii=False, separators=(",", ":"),
+        ).encode()).hexdigest()
         if not query_terms:
             cached = self._cache.get(content_hash)
-            if cached:
-                return CompressOutput(
-                    compressed=cached,
-                    original_token_count=count_tokens(content, model),
-                    compressed_token_count=count_tokens(cached, model),
-                    strategy=f"cached:{source_hint}",
-                )
+            if cached is not None:
+                cached_output = CompressOutput(**json.loads(cached))
+                cached_output.strategy = f"cached:{cached_output.strategy}"
+                return cached_output
 
         # Fast pre-check: if content looks like JSON, try parsing before
         # running the full detector — this avoids the detector's regex
@@ -162,7 +192,8 @@ class ContentRouter:
                     json_output = self._crusher.compress(content, source_hint, model, query_terms)
                     if json_output:
                         json_output.content_type = "json"
-                        self._cache.put(content_hash, json_output.compressed)
+                        if not query_terms:
+                            self._cache.put(content_hash, json.dumps(asdict(json_output), ensure_ascii=False))
                         return json_output
             except (json.JSONDecodeError, ValueError):
                 pass
@@ -174,9 +205,9 @@ class ContentRouter:
         if content_type == "json":
             output = self._compress_json(content, source_hint, model, query_terms)
         elif content_type == "log":
-            output = self._compress_log(content, source_hint, model)
+            output = self._compress_log(content, source_hint, model, query_terms)
         elif content_type == "search":
-            output = self._compress_search(content, source_hint, model)
+            output = self._compress_search(content, source_hint, model, query_terms)
         elif content_type == "code":
             output = self._compress_code(content, source_hint, model)
         elif content_type == "markdown":
@@ -190,13 +221,13 @@ class ContentRouter:
         elif content_type == "git_diff":
             output = self._compress_git_diff(content, source_hint, model)
         else:
-            output = self._compress_text(content, source_hint, model)
+            output = self._compress_text(content, source_hint, model, query_terms)
 
         # Tag the output with the content type so callers can decide
         # whether the recursive JSON phase is still needed.
         if output and not query_terms:
             output.content_type = content_type
-            self._cache.put(content_hash, output.compressed)
+            self._cache.put(content_hash, json.dumps(asdict(output), ensure_ascii=False))
         elif output:
             output.content_type = content_type
 
@@ -222,16 +253,20 @@ class ContentRouter:
             pass
         return None
 
-    def _compress_log(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+    def _compress_log(
+        self, content: str, source_hint: str, model: str, query_terms: set[str] | None = None
+    ) -> CompressOutput | None:
         """Compress log content."""
-        output = self._log_compressor.compress(content, source_hint, model)
+        output = self._log_compressor.compress(content, source_hint, model, query_terms)
         if output:
             output.content_type = "log"
         return output
 
-    def _compress_search(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+    def _compress_search(
+        self, content: str, source_hint: str, model: str, query_terms: set[str] | None = None
+    ) -> CompressOutput | None:
         """Compress search results."""
-        output = self._search_compressor.compress(content, source_hint, model)
+        output = self._search_compressor.compress(content, source_hint, model, query_terms)
         if output:
             output.content_type = "search"
         return output
@@ -282,16 +317,18 @@ class ContentRouter:
             output.content_type = "git_diff"
         return output
 
-    def _compress_text(self, content: str, source_hint: str, model: str) -> CompressOutput | None:
+    def _compress_text(
+        self, content: str, source_hint: str, model: str, query_terms: set[str] | None = None
+    ) -> CompressOutput | None:
         """Compress plain text with quality-gated fallback:
         TF-IDF (lightweight) → LLM summarizer (deep) → ML token-retention (final pass)."""
         # Pass 1: TF-IDF sentence scoring (lightweight, no external deps)
-        tfidf_output = self._text_compressor.compress(content, source_hint, model)
+        tfidf_output = self._text_compressor.compress(content, source_hint, model, query_terms)
         if tfidf_output:
             tfidf_output.content_type = "text"
 
         # Pass 2: LLM summarization (deep compression, quality-gated)
-        if self._llm_summarizer is not None:
+        if self._llm_summarizer is not None and not query_terms:
             llm_result = self._llm_summarizer.compress(
                 content,
                 model=model,
@@ -319,9 +356,16 @@ class ContentRouter:
 
         # Pass 3: ML token-retention (optional final pass)
         if self._ml_compressor is not None:
-            ml_output = self._ml_compressor.compress(output.compressed, source_hint, model)
+            ml_output = self._ml_compressor.compress(output.compressed, source_hint, model, query_terms=query_terms)
             if ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count:
-                return ml_output
+                return CompressOutput(
+                    compressed=ml_output.compressed,
+                    original_token_count=output.original_token_count,
+                    compressed_token_count=ml_output.compressed_token_count,
+                    strategy=ml_output.strategy,
+                    content_type="text",
+                    metadata={**ml_output.metadata, "precompression_strategy": output.strategy},
+                )
         return output
 
     def get_stats(self) -> dict[str, Any]:
@@ -329,4 +373,6 @@ class ContentRouter:
         return {
             "cache_size": len(self._cache),
             "cache_max_size": self._cache._max_size,
+            "cache_payload_bytes": self._cache.payload_bytes,
+            "cache_max_bytes": self._cache._max_bytes,
         }

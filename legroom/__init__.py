@@ -38,6 +38,7 @@ from .compressors import (
     CompressOutput,
     ContentDetector,
     ContentRouter,
+    CSVCompressor,
     JsonCanonicalizer,
     JsonCanonicalizeResult,
     LLMSummarizer,
@@ -61,6 +62,9 @@ from .compressors import (
     compact_lossless,
     compute_optimal_k,
     count_unique_simhash,
+    expand_diff,
+    expand_records,
+    expand_table,
     route_embedded_json,
 )
 
@@ -75,6 +79,7 @@ from .runtime.pipeline import TransformPipeline, TransformResult, create_default
 
 __all__ = [
     "CCRToolInjector",
+    "CSVCompressor",
     "CalibrationStats",
     "CliCompressResult",
     "CodeCompressor",
@@ -134,6 +139,9 @@ __all__ = [
     "create_resolution_prompt",
     "create_system_instructions",
     "dedup_blocks",
+    "expand_diff",
+    "expand_records",
+    "expand_table",
     "extract_query_terms",
     "get_dashboard_html",
     "latest_query_terms",

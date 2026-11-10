@@ -5,20 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from anyio import CancelScope
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from .._version import __version__
+from ..analysis.budget import BudgetCompressor, BudgetResult
 from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from ..ccr.tool_injection import create_ccr_tool_definition
@@ -39,12 +43,48 @@ from .body_forwarding import select_outbound_body
 from .compression_cache import CachedCompression, CompressionResultCache
 from .headers import filter_request_headers, filter_response_headers
 from .observability import ProxyMetrics
-from .protocols import ProxyMode, compression_view, normalize_mode
+from .protocols import ProxyMode, compression_view, estimate_request_tokens, normalize_mode
 from .proxy_state import ProxyState
 
 _CCR_RETRIEVE_MAX_HOPS = 4
 
 logger = logging.getLogger(__name__)
+
+
+class _UpstreamStreamingResponse(StreamingResponse):
+    """Close owned resources even if ASGI sending fails before iteration."""
+
+    def __init__(self, *args: Any, cleanup: Callable[[], Awaitable[None]], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cleanup = cleanup
+        self.on_complete: Callable[[], None] | None = None
+
+    async def aclose(self) -> None:
+        try:
+            with CancelScope(shield=True):
+                try:
+                    close = getattr(self.body_iterator, "aclose", None)
+                    if close is not None:
+                        await close()
+                finally:
+                    await self._cleanup()
+        finally:
+            if self.on_complete is not None:
+                callback, self.on_complete = self.on_complete, None
+                callback()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.aclose()
+
+
+class _BudgetExceeded(Exception):
+    def __init__(self, estimated_tokens: int, budget: int) -> None:
+        super().__init__("Estimated input exceeds the configured token budget")
+        self.estimated_tokens = estimated_tokens
+        self.budget = budget
 
 
 def _with_raw_headers(response: Response, headers: list[tuple[bytes, bytes]]) -> Response:
@@ -107,7 +147,23 @@ class LegroomProxy:
             [list[dict[str, Any]], list[dict[str, Any]]], float
         ]
         | None = None,
+        target_budget: int | None = None,
+        budget_max_iterations: int = 3,
+        budget_policy: str = "forward",
     ) -> None:
+        if target_budget is not None and (isinstance(target_budget, bool) or not isinstance(target_budget, int) or target_budget <= 0):
+            raise ValueError("target_budget must be a positive integer")
+        if isinstance(budget_max_iterations, bool) or not isinstance(budget_max_iterations, int) or budget_max_iterations <= 0:
+            raise ValueError("budget_max_iterations must be a positive integer")
+        if budget_policy not in {"forward", "reject"}:
+            raise ValueError("budget_policy must be 'forward' or 'reject'")
+        if budget_policy == "reject" and target_budget is None:
+            raise ValueError("budget_policy='reject' requires target_budget")
+        if budget_policy == "reject" and shadow_mode:
+            raise ValueError("budget_policy='reject' cannot be combined with shadow_mode")
+        self.budget_policy = budget_policy
+        self.target_budget = target_budget
+        self.budget_max_iterations = budget_max_iterations
         # Resolve API key from parameter or environment variable
         self.api_key = _resolve_api_key(api_key)
 
@@ -146,9 +202,12 @@ class LegroomProxy:
         self._stable_prefix_cache: StablePrefixCache | None = (
             StablePrefixCache() if backend == "llama_cpp" else None
         )
-        if max_compression_concurrency < 1:
-            raise ValueError("max_compression_concurrency must be at least 1")
+        if isinstance(max_compression_concurrency, bool) or not isinstance(max_compression_concurrency, int) or max_compression_concurrency < 1:
+            raise ValueError("max_compression_concurrency must be a positive integer")
+        if isinstance(compression_timeout, bool) or not isinstance(compression_timeout, (int, float)) or not math.isfinite(compression_timeout) or compression_timeout <= 0:
+            raise ValueError("compression_timeout must be finite and positive")
         self._compression_slots = asyncio.Semaphore(max_compression_concurrency)
+        self._compression_tasks: set[asyncio.Task[CompressResult | BudgetResult]] = set()
         self._compression_timeout = compression_timeout
 
         # Create FastAPI app with lifespan
@@ -233,32 +292,105 @@ class LegroomProxy:
         from .proxy_dashboard import get_dashboard_html
         return HTMLResponse(content=get_dashboard_html())
 
+    async def _run_compression(
+        self,
+        compressor: Callable[..., CompressResult | BudgetResult],
+        messages: list[dict[str, Any]],
+        *,
+        model: str,
+        config: CompressConfig,
+        compression_store: CompressionStore | None = None,
+    ) -> CompressResult | BudgetResult:
+        """Bound submitted work until its real thread lifetime ends.
+
+        Queue time consumes the same deadline. Shielding prevents a timeout or
+        disconnected caller from cancelling the task that owns the worker slot.
+        No task is submitted for callers that time out waiting for a slot.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._compression_timeout
+        await asyncio.wait_for(self._compression_slots.acquire(), self._compression_timeout)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            self._compression_slots.release()
+            raise TimeoutError
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(
+                compressor, messages, model=model, config=config,
+                compression_store=compression_store if compression_store is not None else self._compression_store.fork(),
+                shared_prefix_cache=self._stable_prefix_cache,
+            ))
+        except BaseException:
+            self._compression_slots.release()
+            raise
+        self._compression_tasks.add(worker)
+
+        def completed(task: asyncio.Task[CompressResult | BudgetResult]) -> None:
+            self._compression_tasks.discard(task)
+            self._compression_slots.release()
+            # Retrieve late exceptions even when the request already timed out.
+            if not task.cancelled():
+                task.exception()
+
+        worker.add_done_callback(completed)
+        return await asyncio.wait_for(asyncio.shield(worker), remaining)
+
     async def _handle_request(self, request: Request) -> Response:
         """Compress recognized protocols and transparently forward everything else."""
         route = request.url.path if request.url.path in {
             "/v1/chat/completions", "/v1/responses"
         } else "passthrough"
         started = self._metrics.begin()
+
+        def release_retrievals() -> None:
+            lease = getattr(request.state, "retrieval_lease", None)
+            if lease is not None:
+                lease.close()
+                request.state.retrieval_lease = None
+
         try:
             response = await self._handle_request_inner(request)
         except BaseException:
+            release_retrievals()
             self._metrics.finish(request.method, route, 500, started)
             raise
         response.headers.setdefault("x-legroom-request-id", request.state.request_id)
+        budget_status = getattr(request.state, "budget_status", None)
+        if budget_status is not None:
+            response.headers["x-legroom-token-budget"] = str(self.target_budget)
+            response.headers["x-legroom-estimated-input-tokens"] = str(budget_status)
+            response.headers["x-legroom-budget-met"] = str(budget_status <= self.target_budget).lower()
         if isinstance(response, StreamingResponse):
             original_iterator = response.body_iterator
+
+            completed = False
+
+            def finish() -> None:
+                nonlocal completed
+                if not completed:
+                    completed = True
+                    release_retrievals()
+                    self._metrics.finish(request.method, route, response.status_code, started)
 
             async def measured_stream() -> AsyncIterator[bytes | str | memoryview]:
                 try:
                     async for chunk in original_iterator:
                         yield chunk
                 finally:
-                    self._metrics.finish(
-                        request.method, route, response.status_code, started
-                    )
+                    try:
+                        with CancelScope(shield=True):
+                            close = getattr(original_iterator, "aclose", None)
+                            if close is not None:
+                                await close()
+                    finally:
+                        finish()
+
+            if isinstance(response, _UpstreamStreamingResponse):
+                response.on_complete = finish
 
             response.body_iterator = measured_stream()
         else:
+            release_retrievals()
             self._metrics.finish(request.method, route, response.status_code, started)
         return response
 
@@ -282,7 +414,19 @@ class LegroomProxy:
                 view = compression_view(path, body, self.mode)
 
             if self.compress_context and view is not None and view.messages:
-                policy = f"v2:ccr={path == '/v1/chat/completions'}"
+                assert body is not None
+                selected_budget = None
+                if self.target_budget is not None:
+                    frozen_cost = max(0, estimate_request_tokens(body, view) - count_tokens_messages(view.messages, view.model))
+                    selected_budget = max(1, self.target_budget - frozen_cost)
+                policy = json.dumps({
+                    "version": 3, "ccr": path == "/v1/chat/completions",
+                    "backend": self.backend,
+                    "target_budget": self.target_budget,
+                    "selected_budget": selected_budget,
+                    "budget_max_iterations": self.budget_max_iterations,
+                    "disabled_phases": self._calibration.disabled_phases,
+                }, sort_keys=True)
 
                 # ---- Tool schema canonicalization (llama.cpp KV cache) ----
                 # Tool definitions are 10-50KB sent in full every request.
@@ -300,52 +444,13 @@ class LegroomProxy:
                         body = canon_result.body
                         body_mutated = True
 
-                # ---- Choose cache key strategy ----
-                # When StablePrefixCache is active (llama.cpp), the stable prefix
-                # (system prompt, tool definitions) repeats across turns while only
-                # the conversation tail changes. On a StablePrefixCache hit, the tail
-                # is compressed independently against the fixed prefix, so the
-                # compression result is a pure function of the tail. We key the
-                # compression cache by tail alone (partitioned by prefix) so that
-                # repeated conversation patterns across different turns get cache
-                # hits — dramatically improving hit rates for llama.cpp.
-                if self.backend == "llama_cpp" and self._stable_prefix_cache is not None:
-                    # Try StablePrefixCache first — on hit, use tail-based key.
-                    # Use the *current* request's tail (view.messages), not the
-                    # stored entry's tail, so repeated conversation patterns
-                    # get cache hits regardless of which prefix entry was cached.
-                    _spc = self._stable_prefix_cache
-                    sp_key = _spc.key_for_messages(
-                        messages=view.messages, model=view.model
-                    )
-                    sp_entry = _spc.get(sp_key)
-                    if sp_entry is not None:
-                        # Prefix cache hit — key by tail only
-                        tail = [msg for msg in view.messages
-                                if msg.get("role") not in ("system", "tool", "function")]
-                        if not tail:
-                            tail = view.messages[1:] if len(view.messages) > 1 else view.messages
-                        cache_key = self._compression_cache.tail_key(
-                            model=view.model,
-                            tail_messages=tail,
-                        )
-                    else:
-                        # Prefix cache miss — fall back to full-message key
-                        cache_key = self._compression_cache.key(
-                            protocol=view.protocol,
-                            model=view.model,
-                            mode=self.mode,
-                            messages=view.messages,
-                            policy=policy,
-                        )
-                else:
-                    cache_key = self._compression_cache.key(
-                        protocol=view.protocol,
-                        model=view.model,
-                        mode=self.mode,
-                        messages=view.messages,
-                        policy=policy,
-                    )
+                # Cached values contain full conversations. Both their original
+                # context and the active calibration policy must match, even on
+                # stable-prefix hits. Prefix reuse remains an internal cache.
+                cache_key = self._compression_cache.key(
+                    protocol=view.protocol, model=view.model, mode=self.mode,
+                    messages=view.messages, policy=policy,
+                )
 
                 cached = self._compression_cache.get(cache_key)
                 if (
@@ -369,45 +474,46 @@ class LegroomProxy:
                         # Decompose into stable prefix + conversation tail so
                         # the compressed prefix is cached and reused identically
                         # across requests — the key to llama.cpp KV cache hits.
-                        stable_prefix_cache_enabled=self.backend == "llama_cpp",
+                        stable_prefix_cache_enabled=self.backend == "llama_cpp" and selected_budget is None,
                     )
-                    async with self._compression_slots:
-                        try:
-                            result = await asyncio.wait_for(
-                                asyncio.to_thread(
-                                    compress,
-                                    view.messages,
-                                    model=view.model,
-                                    config=config,
-                                    compression_store=self._compression_store,
-                                    shared_prefix_cache=self._stable_prefix_cache,
-                                ),
-                                timeout=self._compression_timeout,
-                            )
-                        except TimeoutError:
-                            logger.warning(
-                                "Compression timed out after %.0fs; falling back to uncompressed",
-                                self._compression_timeout,
-                            )
-                            token_count = count_tokens_messages(view.messages, view.model)
-                            result = CompressResult(
-                                messages=list(view.messages),
-                                tokens_before=token_count,
-                                tokens_after=token_count,
-                                tokens_saved=0,
-                                transforms_applied=["compression_timeout"],
-                                warnings=[f"compression timed out after {self._compression_timeout:.0f}s"],
-                            )
+                    compressor = compress if selected_budget is None else BudgetCompressor(
+                        target_budget=selected_budget, min_budget=1,
+                        max_iterations=self.budget_max_iterations,
+                    ).compress
+                    result: CompressResult | BudgetResult
+                    staged_store = self._compression_store.fork()
+                    try:
+                        result = await self._run_compression(
+                            compressor, view.messages, model=view.model, config=config,
+                            compression_store=staged_store,
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "Compression timed out after %.0fs; falling back to uncompressed",
+                            self._compression_timeout,
+                        )
+                        self._metrics.record_error("compression_timeout")
+                        token_count = count_tokens_messages(view.messages, view.model)
+                        result = CompressResult(
+                            messages=list(view.messages),
+                            tokens_before=token_count,
+                            tokens_after=token_count,
+                            tokens_saved=0,
+                            transforms_applied=["compression_timeout"],
+                            warnings=[f"compression timed out after {self._compression_timeout:.0f}s"],
+                        )
                     quality: float | None = None
+                    quality_evaluation_failed = False
                     if self._quality_evaluator is not None:
                         try:
                             quality = self._quality_evaluator(view.messages, result.messages)
-                            if not 0 <= quality <= 1:
-                                raise ValueError("quality evaluator must return a value from 0 to 1")
+                            if isinstance(quality, bool) or not isinstance(quality, (int, float)) or not 0 <= quality <= 1:
+                                raise ValueError("quality evaluator must return a number from 0 to 1")
                         except Exception as exc:  # noqa: BLE001 - injected evaluators define errors
                             logger.warning("Quality evaluator failed: %s", exc)
                             self._metrics.record_error("quality_evaluator")
-                            quality = 0.0
+                            quality = None
+                            quality_evaluation_failed = True
                     ccr_hashes = result.metadata.get("ccr_hashes") if result.metadata else None
                     phase_reports = result.metadata.get("phase_reports", []) if result.metadata else []
                     if isinstance(phase_reports, list):
@@ -422,18 +528,23 @@ class LegroomProxy:
                         if "failed:" in warning.lower():
                             phase = warning.split(" failed:", 1)[0].lower().replace(" ", "_")
                             self._metrics.record_error(f"phase_{phase}")
-                    if (
-                        quality is not None
-                        and quality < self._calibration.config.minimum_quality
-                    ):
+                    quality_rollback = quality_evaluation_failed or (
+                        quality is not None and quality < self._calibration.config.minimum_quality
+                    )
+                    publication_failed = False
+                    if ccr_hashes and not quality_rollback and not self.shadow_mode:
+                        publication_failed = not self._compression_store.publish(staged_store, tuple(ccr_hashes))
+                    if quality_rollback or publication_failed:
                         cached = CachedCompression(
                             messages=view.messages,
                             tokens_before=result.tokens_before,
                             tokens_after=result.tokens_before,
-                            transforms=["quality_rollback"],
+                            transforms=["retrieval_store_rollback" if publication_failed else "quality_rollback"],
                         )
                         ccr_hashes = None
-                        self._metrics.record_error("quality_rollback")
+                        if publication_failed:
+                            result.warnings.append("Retrieval store publication failed: original messages preserved")
+                        self._metrics.record_error("retrieval_store_rollback" if publication_failed else "quality_rollback")
                     else:
                         if ccr_hashes:
                             self._state.record_ccr_store(len(ccr_hashes))
@@ -451,12 +562,26 @@ class LegroomProxy:
                     transforms = [*cached.transforms, "compression_cache_hit"]
                     warnings = []
 
+                if cached.ccr_hashes and not self.shadow_mode:
+                    lease = self._compression_store.acquire(cached.ccr_hashes)
+                    if lease is None:
+                        self._compression_cache.discard(cache_key)
+                        cached = CachedCompression(
+                            messages=view.messages, tokens_before=cached.tokens_before,
+                            tokens_after=cached.tokens_before, transforms=["retrieval_lease_rollback"],
+                        )
+                        transforms = list(cached.transforms)
+                        warnings = [*warnings, "Retrieval references expired before forwarding; original messages preserved"]
+                        self._metrics.record_error("retrieval_lease_rollback")
+                    else:
+                        request.state.retrieval_lease = lease
+
                 assert body is not None
                 if self.shadow_mode:
                     self._metrics.record_shadow(cached.tokens_before, cached.tokens_after)
                     transforms = [*transforms, "shadow_mode"]
                 else:
-                    body_mutated = view.apply(body, cached.messages)
+                    body_mutated = view.apply(body, cached.messages, allow_system_prefix=bool(cached.ccr_hashes))
                 self._state.record_request(
                     request_id=request_id,
                     model=view.model,
@@ -466,7 +591,7 @@ class LegroomProxy:
                     transforms_applied=transforms,
                     warnings=warnings,
                 )
-                if cached.has_ccr and path == "/v1/chat/completions":
+                if cached.has_ccr and path == "/v1/chat/completions" and not self.shadow_mode:
                     tools = body.setdefault("tools", [])
                     names = {
                         tool.get("function", {}).get("name")
@@ -481,6 +606,11 @@ class LegroomProxy:
                 body_mutated = self._provider_cache.apply(
                     body, protocol=view.protocol
                 ) or body_mutated
+
+            if self.target_budget is not None and body is not None and view is not None:
+                request.state.budget_status = estimate_request_tokens(body, view)
+                if self.budget_policy == "reject" and request.state.budget_status > self.target_budget:
+                    raise _BudgetExceeded(request.state.budget_status, self.target_budget)
 
             headers = filter_request_headers(request.headers.raw)
             if self.api_key:
@@ -500,24 +630,38 @@ class LegroomProxy:
             if is_stream:
                 usage_parser = StreamingUsageParser()
 
+                cleanup_started = False
+
+                async def cleanup() -> None:
+                    nonlocal cleanup_started
+                    if cleanup_started:
+                        return
+                    cleanup_started = True
+                    self._record_provider_usage(usage_parser.usage)
+                    with CancelScope(shield=True):
+                        await upstream.aclose()
+
                 async def stream_generator() -> AsyncIterator[bytes]:
                     try:
                         async for chunk in upstream.aiter_raw():
                             usage_parser.feed(chunk)
                             yield chunk
                     finally:
-                        self._record_provider_usage(usage_parser.usage)
-                        await upstream.aclose()
+                        await cleanup()
 
-                response = StreamingResponse(
-                    stream_generator(), status_code=upstream.status_code, media_type=None
+                response = _UpstreamStreamingResponse(
+                    stream_generator(), status_code=upstream.status_code, media_type=None,
+                    cleanup=cleanup,
                 )
                 return _with_raw_headers(
                     response, filter_response_headers(upstream.headers.raw, streaming=True)
                 )
 
-            raw_body = b"".join([chunk async for chunk in upstream.aiter_raw()])
-            await upstream.aclose()
+            try:
+                raw_body = b"".join([chunk async for chunk in upstream.aiter_raw()])
+            finally:
+                with CancelScope(shield=True):
+                    await upstream.aclose()
             if path == "/v1/chat/completions" and body and upstream.status_code == 200 and "tools" in body:
                 try:
                     response_document = json.loads(raw_body)
@@ -525,7 +669,8 @@ class LegroomProxy:
                     response_document = None
                 if isinstance(response_document, dict):
                     response_document, upstream, recalled_body = await self._resolve_ccr_retrieve_loop(
-                        client, body, response_document, headers, upstream, target
+                        client, body, response_document, headers, upstream, target,
+                        budget_observer=lambda tokens: setattr(request.state, "budget_status", tokens),
                     )
                     if recalled_body is not None:
                         raw_body = recalled_body
@@ -541,6 +686,15 @@ class LegroomProxy:
             return _with_raw_headers(
                 standard_response, filter_response_headers(upstream.headers.raw, streaming=False)
             )
+        except _BudgetExceeded as exc:
+            request.state.budget_status = exc.estimated_tokens
+            self._metrics.record_error("budget_exceeded")
+            return JSONResponse({"error": {
+                "type": "context_budget_exceeded",
+                "message": str(exc),
+                "budget": exc.budget,
+                "estimated_input_tokens": exc.estimated_tokens,
+            }}, status_code=413)
         except (json.JSONDecodeError, UnicodeDecodeError):
             return JSONResponse(
                 {"error": {"type": "invalid_request", "message": "Request body must be valid UTF-8 JSON"}},
@@ -588,6 +742,7 @@ class LegroomProxy:
         headers: list[tuple[bytes, bytes]],
         initial_response: httpx.Response,
         target_url: str,
+        budget_observer: Callable[[int], None] | None = None,
     ) -> tuple[dict[str, Any], httpx.Response, bytes | None]:
         """Resolve any ccr_retrieve tool calls server-side and re-call upstream.
 
@@ -607,22 +762,35 @@ class LegroomProxy:
         recalled_body: bytes | None = None
 
         for _ in range(_CCR_RETRIEVE_MAX_HOPS):
-            choices = resp_body.get("choices", [])
-            if not choices:
+            choices = resp_body.get("choices")
+            # Do not pick a completion on the caller's behalf or construct a
+            # partial tool-result turn. Unsupported responses pass through.
+            if not isinstance(choices, list) or len(choices) != 1:
                 break
             choice = choices[0]
-            if choice.get("finish_reason") != "tool_calls":
+            if not isinstance(choice, dict) or choice.get("finish_reason") != "tool_calls":
                 break
-
-            message = choice.get("message", {})
-            tool_calls = message.get("tool_calls") or []
-
-            retrieve_calls = [
-                tc for tc in tool_calls
-                if isinstance(tc, dict) and tc.get("function", {}).get("name") == "ccr_retrieve"
-            ]
-            if not retrieve_calls:
+            message = choice.get("message")
+            if not isinstance(message, dict) or message.get("role") != "assistant":
                 break
+            tool_calls = message.get("tool_calls")
+            if not isinstance(tool_calls, list) or not tool_calls:
+                break
+            if not all(
+                isinstance(call, dict)
+                and isinstance(call.get("id"), str) and bool(call["id"])
+                and call.get("type", "function") == "function"
+                and isinstance(call.get("function"), dict)
+                and call["function"].get("name") == "ccr_retrieve"
+                for call in tool_calls
+            ):
+                break
+            if len({call["id"] for call in tool_calls}) != len(tool_calls):
+                break
+            retrieve_calls = tool_calls
+            # This upstream call has already been billed, including when the
+            # expanded follow-up is rejected before it can be sent.
+            self._record_provider_usage(parse_cache_usage(resp_body))
 
             tool_messages = []
             for call in retrieve_calls:
@@ -631,9 +799,12 @@ class LegroomProxy:
                     args = json.loads(func.get("arguments") or "{}")
                 except (ValueError, TypeError):
                     args = {}
-                hash_key = args.get("hash", "")
-                original = self._compression_store.retrieve(hash_key)
-                if original is not None:
+                hash_key = args.get("hash") if isinstance(args, dict) else None
+                valid_hash = isinstance(hash_key, str) and bool(hash_key)
+                original = self._compression_store.retrieve(hash_key) if isinstance(hash_key, str) and hash_key else None
+                if not valid_hash:
+                    result_content = "[Invalid ccr_retrieve arguments: expected an object with a nonempty string hash.]"
+                elif original is not None:
                     self._state.record_ccr_retrieve()
                     result_content = original
                 else:
@@ -649,6 +820,15 @@ class LegroomProxy:
             messages.extend(tool_messages)
             body = {**body, "messages": messages}
 
+            if self.target_budget is not None:
+                retry_view = compression_view("/v1/chat/completions", body, self.mode)
+                if retry_view is not None:
+                    estimate = estimate_request_tokens(body, retry_view)
+                    if budget_observer is not None:
+                        budget_observer(estimate)
+                    if self.budget_policy == "reject" and estimate > self.target_budget:
+                        raise _BudgetExceeded(estimate, self.target_budget)
+
             outbound = select_outbound_body(body=body, original=b"", mutated=True)
             retry_headers = [
                 (name, value) for name, value in headers if name.lower() != b"accept-encoding"
@@ -658,12 +838,18 @@ class LegroomProxy:
                 "POST", target_url, content=outbound.content, headers=retry_headers
             )
             last_resp = await client.send(retry_request, stream=True)
-            recalled_body = b"".join([chunk async for chunk in last_resp.aiter_raw()])
-            await last_resp.aclose()
             try:
-                resp_body = json.loads(recalled_body)
+                recalled_body = b"".join([chunk async for chunk in last_resp.aiter_raw()])
+            finally:
+                with CancelScope(shield=True):
+                    await last_resp.aclose()
+            try:
+                parsed_response = json.loads(recalled_body)
             except (json.JSONDecodeError, UnicodeDecodeError):
                 break
+            if not isinstance(parsed_response, dict):
+                break
+            resp_body = parsed_response
             if last_resp.status_code != 200:
                 break
 
@@ -676,6 +862,8 @@ class LegroomProxy:
             "mode": self.mode,
             "shadow_mode": self.shadow_mode,
             "inflight_requests": self._metrics.inflight,
+            "compression_workers": len(self._compression_tasks),
+            "retrieval_store": self._compression_store.get_stats(),
             "provider_cache": {
                 "mode": self._provider_cache.mode,
                 "input_tokens": self._metrics.cache_input_tokens,

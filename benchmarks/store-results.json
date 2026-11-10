@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "python_version": "3.14.8",
+  "source_sha256": "c20f26be6def2176b46d758e8afc3d926131704f636ac3d268761a9759ebc2e2",
+  "repeat": 5,
+  "admissions_per_repeat": 100,
+  "byte_limit": null,
+  "evidence": "local_microbenchmark_not_end_to_end_inference",
+  "results": [
+    {
+      "capacity": 1000,
+      "fill_ms_p50": 1.019904,
+      "full_store_admission_us_p50": 1.25,
+      "snapshot_ms_p50": 0.053868
+    },
+    {
+      "capacity": 10000,
+      "fill_ms_p50": 10.946182,
+      "full_store_admission_us_p50": 1.27,
+      "snapshot_ms_p50": 0.573774
+    }
+  ]
+}

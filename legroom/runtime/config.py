@@ -15,7 +15,7 @@ class CompressConfig:
     # The model's immediate context is the most critical for reasoning.
     protect_recent: int = 3
     verbosity_level: int = 2
-    # Threshold for token-level retention (ML compressor)
+    # P(keep) threshold for ML scoring; higher values drop more tokens.
     retention_threshold: float = 0.5
     # Minimum compression ratio to accept (0.0 = always accept).
     # Values below 0.15 are usually noise removal, not real compression.
@@ -40,16 +40,20 @@ class CompressConfig:
     strict: bool = False
     # Salience tracking
     track_salience: bool = True
-    # Bias JSON array compression toward items relevant to the latest
-    # user message instead of compressing purely on structural redundancy.
+    # Bias JSON arrays toward the latest user message and preserve matching
+    # plain-text sentences before filling the remaining compression budget.
     query_aware: bool = True
     # Use compute_optimal_k (SimHash near-dup + Kneedle) to skip summarizing
     # JSON array groups that turn out to be too diverse to benefit from it.
     adaptive_sizing: bool = True
     size_bias: float = 1.0
+    # Fraction of plain-text sentences retained, before query-evidence protection.
+    text_keep_ratio: float = 0.5
+    # Experimental bounded redundancy-aware sentence selection.
+    text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf"
     # Opt-in ML token-retention compression (Kompress-v2-base) for plain-text
     # content. Lossy and requires `pip install legroom[ml]` plus the model
-    # files (see README) — falls back to the lossless TextCompressor when
+    # files (see README) — falls back to the sentence-ranking TextCompressor when
     # the optional deps or model aren't available. Off by default.
     ml_compress_enabled: bool = False
     ml_model_path: str | None = None
@@ -108,7 +112,7 @@ class CompressConfig:
     llm_api_key: str | None = None
     llm_timeout: float = 30.0
     # Compression calibration — adaptive compression based on outcomes.
-    # Tracks compression quality over time and adjusts aggressiveness.
+    # Execution statistics are collected without inventing downstream quality.
     calibration_enabled: bool = False
     calibration_window_size: int = 100
     calibration_min_samples: int = 10

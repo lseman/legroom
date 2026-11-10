@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import os
 import re
-from collections import defaultdict
 from collections.abc import Iterable
 
+from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
 # Below this, factoring out a shared prefix costs more (the "# common: ..."
 # heading) than it saves across the group.
 MIN_PREFIX_CHARS = 8
+_SEARCH_ROW = re.compile(r"^(.+?):(\d+):(.*)$")
 
 
 class SearchCompressor:
@@ -21,57 +22,70 @@ class SearchCompressor:
     being a call to the same function)."""
 
     def compress(
-        self, content: str, source_hint: str = "search", model: str = "gpt-4o"
+        self, content: str, source_hint: str = "search", model: str = "gpt-4o",
+        query_terms: set[str] | None = None,
     ) -> CompressOutput:
-        """Compress search result content."""
+        """Factor contiguous search rows without dropping or reordering evidence.
+
+        Diagnostics, context lines, separators, and unsupported formats pass
+        through verbatim. Query-relevant rows retain their full path/line/text
+        representation. File groups and optional common-prefix factoring are
+        accepted only when they save tokens over the original rows.
+        """
         lines = content.split("\n")
-        if len(lines) < 5:
-            return CompressOutput(
-                compressed=content,
-                original_token_count=count_tokens(content, model),
-                compressed_token_count=count_tokens(content, model),
-                strategy="search_compressor",
-            )
+        evidence_terms = distinguishing_query_terms(lines, query_terms or set())
+        result: list[str] = []
+        path: str | None = None
+        group: list[tuple[str, str, str]] = []
 
-        # Group by file
-        files = defaultdict(list)
+        def flush() -> None:
+            if not group or path is None:
+                return
+            original = "\n".join(row[0] for row in group)
+            candidates = [original]
+            if len(group) >= 2:
+                candidates.append("\n".join([
+                    path, *[f"  {number}: {body}" for _, number, body in group],
+                ]))
+                prefix = self._common_prefix(body for _, _, body in group)
+                if prefix:
+                    candidates.append("\n".join([
+                        path, f"  # common: {prefix}…",
+                        *[f"  {number}: …{body[len(prefix):]}" for _, number, body in group],
+                    ]))
+            result.append(min(candidates, key=lambda candidate: count_tokens(candidate, model)))
+            group.clear()
+
         for line in lines:
-            match = re.match(r"^(\S+):(\d+):(.*)", line)
-            if match:
-                files[match.group(1)].append((int(match.group(2)), match.group(3)))
-
-        if len(files) <= 1:
-            return CompressOutput(
-                compressed=content,
-                original_token_count=count_tokens(content, model),
-                compressed_token_count=count_tokens(content, model),
-                strategy="search_compressor",
-            )
-
-        # Rebuild with file headings, factoring out a common leading
-        # substring per file group when most of its matches share one
-        # (e.g. repeated calls to the same function/constructor).
-        result = []
-        for filepath, matches in files.items():
-            result.append(filepath)
-            ordered = sorted(matches)
-            prefix = self._common_prefix(line_content for _, line_content in ordered)
-            if prefix:
-                result.append(f"  # common: {prefix}\N{HORIZONTAL ELLIPSIS}")
-                for line_num, line_content in ordered:
-                    result.append(f"  {line_num}: \N{HORIZONTAL ELLIPSIS}{line_content[len(prefix):]}")
-            else:
-                for line_num, line_content in ordered:
-                    result.append(f"  {line_num}: {line_content}")
-
+            match = _SEARCH_ROW.match(line)
+            if match is None or query_relevance(line, evidence_terms) > 0:
+                flush()
+                path = None
+                result.append(line)
+                continue
+            filepath, number, body = match.groups()
+            # Spaced filenames require a path separator or extension. This
+            # avoids interpreting prose such as "observed at 09:32:00" as a hit.
+            if any(char.isspace() for char in filepath) and not (
+                "/" in filepath or "\\" in filepath or re.search(r"\.\w+$", filepath)
+            ):
+                flush()
+                path = None
+                result.append(line)
+                continue
+            if path != filepath:
+                flush()
+                path = filepath
+            group.append((line, number, body))
+        flush()
         compressed = "\n".join(result)
-        tokens_before = count_tokens(content, model)
-        tokens_after = count_tokens(compressed, model)
-
+        before, after = count_tokens(content, model), count_tokens(compressed, model)
+        if after >= before:
+            compressed, after = content, before
         return CompressOutput(
             compressed=compressed,
-            original_token_count=tokens_before,
-            compressed_token_count=tokens_after,
+            original_token_count=before,
+            compressed_token_count=after,
             strategy="search_compressor",
         )
 
