@@ -32,8 +32,9 @@ import json
 import logging
 import math
 import threading
+import time
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,7 @@ class CompressionOutcome:
     ratio: float
     success: bool
     quality_score: float | None = None
-    timestamp: float = field(default_factory=lambda: _now())
+    timestamp: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -66,11 +67,6 @@ class CompressionOutcome:
     @property
     def tokens_saved(self) -> float:
         return (1.0 - self.ratio) * 100
-
-
-def _now() -> float:
-    import time
-    return time.time()
 
 
 @dataclass
@@ -287,32 +283,10 @@ class CompressionCalibration:
                 state = {
                     "schema_version": 2,
                     "outcomes": {
-                        k: [
-                            {
-                                "strategy": o.strategy,
-                                "content_type": o.content_type,
-                                "ratio": o.ratio,
-                                "success": o.success,
-                                "quality_score": o.quality_score,
-                                "timestamp": o.timestamp,
-                                "metadata": o.metadata,
-                            }
-                            for o in outcomes
-                        ]
-                        for k, outcomes in self._outcomes.items()
+                        key: [asdict(outcome) for outcome in outcomes]
+                        for key, outcomes in self._outcomes.items()
                     },
-                    "global_outcomes": [
-                        {
-                            "strategy": o.strategy,
-                            "content_type": o.content_type,
-                            "ratio": o.ratio,
-                            "success": o.success,
-                            "quality_score": o.quality_score,
-                            "timestamp": o.timestamp,
-                            "metadata": o.metadata,
-                        }
-                        for o in self._global_outcomes
-                    ],
+                    "global_outcomes": [asdict(outcome) for outcome in self._global_outcomes],
                 }
 
             Path(save_path).parent.mkdir(parents=True, exist_ok=True)
@@ -325,36 +299,17 @@ class CompressionCalibration:
         """Load calibration state from disk."""
         try:
             state = json.loads(Path(path).read_text())
-            if not isinstance(state, dict) or state.get("schema_version", 1) not in {1, 2}:
+            if not isinstance(state, dict) or state.get("schema_version") != 2:
                 raise ValueError("unsupported calibration state")
             if not isinstance(state.get("outcomes", {}), dict):
                 raise ValueError("calibration outcomes must be an object")
 
             with self._lock:
-                for key, outcomes_data in state.get("outcomes", {}).items():
-                    for od in outcomes_data:
-                        outcome = CompressionOutcome(
-                            strategy=od["strategy"],
-                            content_type=od["content_type"],
-                            ratio=od["ratio"],
-                            success=od["success"],
-                            quality_score=od.get("quality_score") if state.get("schema_version") == 2 else None,
-                            timestamp=od.get("timestamp", _now()),
-                            metadata=od.get("metadata", {}),
-                        )
-                        self._outcomes[key].append(outcome)
-
-                for od in state.get("global_outcomes", []):
-                    outcome = CompressionOutcome(
-                        strategy=od["strategy"],
-                        content_type=od["content_type"],
-                        ratio=od["ratio"],
-                        success=od["success"],
-                        quality_score=od.get("quality_score") if state.get("schema_version") == 2 else None,
-                        timestamp=od.get("timestamp", _now()),
-                        metadata=od.get("metadata", {}),
-                    )
-                    self._global_outcomes.append(outcome)
+                for key, records in state.get("outcomes", {}).items():
+                    self._outcomes[key].extend(CompressionOutcome(**record) for record in records)
+                self._global_outcomes.extend(
+                    CompressionOutcome(**record) for record in state.get("global_outcomes", [])
+                )
 
             logger.debug("Calibration state loaded from %s", path)
         except (OSError, KeyError, TypeError, ValueError):

@@ -160,7 +160,7 @@ def test_html_preserves_similar_and_repeated_elements_in_order():
         '<li data-id="A">Deployment is approved.</li>',
     ]
     content = '<ul     id = "decisions" >' + "\n".join(items * 4) + '</ul>'
-    result = HTMLCompressor(near_dup_threshold=0.1).compress(content)
+    result = HTMLCompressor().compress(content)
     assert result.compressed.endswith("\n".join(items * 4) + '</ul>')
     assert result.tokens_saved >= 0
 

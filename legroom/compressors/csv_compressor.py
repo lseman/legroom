@@ -99,21 +99,16 @@ def parse_table(content: str) -> tuple[str, list[str] | None, list[list[str]] | 
 class CSVCompressor:
     """Factor complete cell strings without sampling, rounding, or case folding.
 
-    Legacy constructor tuning arguments remain accepted for compatibility, but
-    never permit cell truncation or approximate row merging. Matrices factor
-    constants by zero-based column index and preserve consecutive duplicate runs.
+    Matrices factor constants by zero-based column index and preserve
+    consecutive duplicate runs.
     """
 
     def __init__(
-        self, min_rows_for_dedup: int = 5, near_dup_threshold: float = 0.9,
-        max_unique_samples: int = 3, max_value_chars: int = 40,
+        self, min_rows_for_dedup: int = 5,
     ) -> None:
         if min_rows_for_dedup < 1:
             raise ValueError("min_rows_for_dedup must be positive")
         self.min_rows_for_dedup = min_rows_for_dedup
-        self.near_dup_threshold = near_dup_threshold
-        self.max_unique_samples = max_unique_samples
-        self.max_value_chars = max_value_chars
 
     def compress(self, content: str, source_hint: str = "csv", model: str = "gpt-4o") -> CompressOutput:
         before = count_tokens(content, model)

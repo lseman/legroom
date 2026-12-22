@@ -225,8 +225,6 @@ class LegroomProxy:
         self._compression_cache = CompressionResultCache(
             maxsize=compression_cache_size, ttl_seconds=compression_cache_ttl
         )
-        # Compatibility alias for dashboard callers from pre-P2 releases.
-        self._request_dedup = self._compression_cache
         self._metrics = ProxyMetrics()
         self.backend = backend
         self._provider_cache = ProviderCachePolicy(
@@ -982,7 +980,7 @@ class LegroomProxy:
 
     async def _get_cache_stats(self) -> JSONResponse:
         """Return compression-result and prefix cache statistics."""
-        dedup_cache = self._request_dedup
+        dedup_cache = self._compression_cache
         result: dict[str, Any] = {
             "compression_results": {
                 "hits": dedup_cache.hits,

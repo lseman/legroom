@@ -297,9 +297,9 @@ def main() -> None:
         description="Legroom — Context compression proxy",
         prog="legroom",
     )
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    subparsers = parser.add_subparsers(dest="command", required=True, help="Available commands")
 
-    # Compress command (default)
+    # Compress command
     compress_parser = subparsers.add_parser("compress", help="Compress messages from stdin")
     compress_parser.add_argument("input", nargs="?", default="-", help="Input file (default: stdin)")
     compress_parser.add_argument("-o", "--output", default="-", help="Output file (default: stdout)")
@@ -407,7 +407,7 @@ def main() -> None:
         help="Compression queue plus execution deadline in seconds (default: 60)",
     )
 
-    args = parser.parse_args(sys.argv[1:] or ["compress"])
+    args = parser.parse_args()
 
     if args.command == "expand":
         expand_stdin(
@@ -417,13 +417,13 @@ def main() -> None:
         )
         return
 
-    if args.command == "proxy" or (not args.command and "--host" in sys.argv):
+    if args.command == "proxy":
         run_proxy(
             host=args.host,
             port=args.port,
             target=args.target,
             api_key=args.api_key,
-            compress_context=not getattr(args, "no_compress", False),
+            compress_context=not args.no_compress,
             mode=args.mode,
             provider_cache_mode=args.provider_cache,
             provider_cache_key=args.prompt_cache_key,
@@ -440,27 +440,17 @@ def main() -> None:
             compression_timeout=args.compression_timeout,
         )
     else:
-        # Default: compress mode (for backwards compatibility)
-        if not args.command:
-            # No subcommand given, try to detect if this is proxy mode
-            if any(arg.startswith("--") for arg in sys.argv[1:]):
-                # Has flags but no command — might be proxy mode
-                args.command = "proxy"
-            else:
-                args.command = "compress"
-
-        if args.command == "compress":
-            compress_stdin(
-                input_file=args.input,
-                model=args.model,
-                output_file=args.output,
-                protect_recent=args.protect_recent,
-                no_optimize=args.no_optimize,
-                no_ccr=args.no_ccr,
-                target_budget=args.target_budget,
-                min_budget=args.min_budget,
-                max_iterations=args.max_iterations,
-            )
+        compress_stdin(
+            input_file=args.input,
+            model=args.model,
+            output_file=args.output,
+            protect_recent=args.protect_recent,
+            no_optimize=args.no_optimize,
+            no_ccr=args.no_ccr,
+            target_budget=args.target_budget,
+            min_budget=args.min_budget,
+            max_iterations=args.max_iterations,
+        )
 
 
 if __name__ == "__main__":

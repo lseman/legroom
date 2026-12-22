@@ -1,6 +1,5 @@
 """Compressors — per-content-type compression strategies and routing."""
 
-from .adaptive_sizer import compute_optimal_k, count_unique_simhash
 from .code_compressor import CodeCompressor
 from .compressor_registry import CompressInput, CompressOutput
 from .content_detector import ContentDetector
@@ -67,8 +66,6 @@ __all__ = [
     "WhitespaceCanonicalizer",
     "YAMLCompressor",
     "compact_lossless",
-    "compute_optimal_k",
-    "count_unique_simhash",
     "expand_diff",
     "expand_records",
     "expand_table",

@@ -82,13 +82,13 @@ def test_summary_overhead_never_expands_input():
 
 
 def test_query_json_fast_path_does_not_pollute_unconditioned_cache():
-    router = ContentRouter(max_items=3)
+    router = ContentRouter()
     content = json.dumps([{"id": i, "status": "ordinary"} for i in range(100)])
     result = router.compress(content, query_terms={"ordinary"})
     assert result is not None
     assert router.get_stats()["cache_size"] == 0
     unconditioned = router.compress(content)
-    fresh = ContentRouter(max_items=3).compress(content)
+    fresh = ContentRouter().compress(content)
     assert unconditioned is not None and fresh is not None
     assert unconditioned.compressed == fresh.compressed
 

@@ -144,7 +144,7 @@ null
 ---
 policy: !DeploymentGuard keep-all-characters
 """
-    result = YAMLCompressor(max_string_chars=2).compress(content)
+    result = YAMLCompressor().compress(content)
     assert YAMLCompressor._signature(list(yaml.scan(result.compressed))) == YAMLCompressor._signature(list(yaml.scan(content)))
     assert "# Do not deploy before approval." in result.compressed
     assert "echo '# keep this'" in result.compressed

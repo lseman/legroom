@@ -17,6 +17,13 @@
 
 **Context compression for LLM agents.** Reduce token usage on every turn without losing the information the model actually needs — a Python-native alternative to [headroom](https://github.com/headroomlabs-ai/headroom), built as a library first and a proxy second.
 
+Opt-in [cost-aware planning and paired agent evaluation](docs/agent-optimization.md)
+compare original/compressed input costs, preserve caller-observed warm prefixes,
+and measure independently executed task outcomes, reported total cost, and failures.
+
+See [cleanup and breaking changes](docs/cleanup.md) for removed legacy controls
+and their replacements.
+
 ## Evaluation
 
 Legroom ships a versioned evaluation suite built from realistic agent traces:
@@ -42,7 +49,7 @@ on the current checkout rather than copied from a separate installation.
 
 ## How it compresses
 
-- **SmartCrusher** — Defaults to lossless matrices for contiguous JSON record groups: constant fields appear once and varying fields retain complete per-row values. Record order, duplicate counts, nested values, and long strings survive. Metadata-key collisions bypass factoring; duplicate object keys and numbers that cannot round-trip at their original precision retain the original text. Legacy lossy summarization remains available with `SmartCrusherConfig(key_shortening=False)`.
+- **SmartCrusher** — Defaults to lossless matrices for contiguous JSON record groups: constant fields appear once and varying fields retain complete per-row values. Record order, duplicate counts, nested values, and long strings survive. Metadata-key collisions bypass factoring; duplicate object keys and numbers that cannot round-trip at their original precision retain the original text.
 - **CacheAligner** — Explicit opt-in replacement of recognized UUIDs, timestamps, hashes, and other identifiers; disabled by default because those literal values may be task evidence
 - **JsonCanonicalizer** — Auto-enabled for `llama_cpp` backend; canonicalizes embedded JSON and tool call arguments (key ordering and formatting outside strings, preserving numeric spellings and literal values) so the tokenized output is identical turn-over-turn
 - **ToolSchemaCanonicalizer** — Auto-enabled for `llama_cpp` backend; canonicalizes the `tools` field in request bodies (sorted keys and compact formatting while preserving numeric types and signed zero). Tool definitions are often 10-50KB sent in full every request — two requests with the same schema but different key ordering tokenize differently and bust the KV cache
@@ -60,7 +67,6 @@ on the current checkout rather than copied from a separate installation.
 - **Read Lifecycle** — Compresses stale or superseded file reads once a later edit or re-read supersedes them
 - **Recursive JSON** — Finds and compresses nested JSON in payloads
 - **Lossless Compaction** — ANSI stripping, run collapse, search heading compression
-- **Adaptive Sizer** — Kneedle-on-bigram-coverage + SimHash clustering controls legacy lossy JSON summarization; lossless matrix factoring needs no entropy or retention guess.
 - **ML Compressor** — Kompress-v2-base ONNX model for token-level retention scoring
 - **CCR (Compression Cache Retrieval)** — Reversible compression with a retrieval tool, so compressed content can be pulled back on demand instead of being lost
 
@@ -93,7 +99,7 @@ Execution success and downstream quality are separate observations.
 `quality_score=None`; `avg_quality` and the aggressiveness recommendation stay
 unknown until callers supply grades. Quality confidence uses the number of
 observed grades, so ungraded requests cannot inflate it. Persisted state uses
-schema version 2; legacy scores without provenance load as unknown.
+schema version 2; older and unversioned state is discarded.
 
 The proxy and SDK phase controller ignores skipped phases, including phases
 already disabled by calibration. Skips cannot rehabilitate a failed phase, and
@@ -175,8 +181,7 @@ Unicode, duplicate headers, empty strings, and precision-sensitive numeric text
 remain unchanged. Restored quoting and record line endings are canonicalized;
 this is a cell-value round trip rather than an identical wire-text round trip.
 The compressor may return canonical CSV or the original text when a matrix would
-not save tokens. Legacy truncation/sampling constructor options remain accepted
-but never permit dropping or altering cells.
+not save tokens. Truncation and sampling options have been removed.
 
 `expand_table()` limits expansion to 100,000 rows and 16 Mi characters by default;
 trusted larger exports can supply `max_rows` and `max_output_chars`. Invalid
@@ -198,8 +203,8 @@ New lossless JSON groups carry `_legroom_records: 2`. Constant fields appear
 once; `_keys` names varying columns, `_values` carries complete rows, and `_count`
 records the total multiplicity. The explicit count must match the matrix height.
 `expand_records()` restores constant fields, varying values, record order, and
-duplicate counts. It also reads version-1 artifacts with their earlier prose
-summaries. Version 2 removes that prose overhead while retaining count validation.
+duplicate counts. Version-1 tagged record artifacts are rejected; version 2
+retains count validation without prose summaries.
 Literal array members and nested objects remain literal; the decoder does not
 recursively reinterpret application data. Output is canonical JSON, preserving
 parsed values rather than original whitespace or key order. The codec's metadata
@@ -241,8 +246,8 @@ index the zero-based dictionary, and concatenation restores the original text
 exactly. The packed representation includes that decoding instruction.
 
 **Expand packed output before passing it to `git apply` or other patch tools.**
-Unprofitable patches pass through unchanged. Legacy context-removal and
-hunk-merging options remain accepted but no longer drop or rewrite evidence.
+Unprofitable patches pass through unchanged. Context-removal and hunk-merging
+options have been removed.
 The compressor only packs inputs up to 16 Mi characters and 100,000 encoded
 segments/dictionary entries. `expand_diff()` enforces those defaults when decoding;
 callers can supply `max_output_chars` and `max_segments` for other trusted inputs.
@@ -257,8 +262,7 @@ result = compress(messages, model="gpt-4o", config=config)
 
 Model profiles are explicit presets so they never silently overwrite caller
 configuration. Set `CompressConfig(use_model_profile=True)` when you want the
-selected model's preset values for `protect_recent`, compression threshold, and
-adaptive-size bias.
+selected model's preset values for `protect_recent`, compression threshold.
 
 ### Compression with a token budget
 
@@ -286,8 +290,8 @@ sibling markers. If publication cannot preserve active references within storage
 the original conversation is returned with a warning.
 
 Budget retries validate numeric controls before tokenization: `text_keep_ratio`
-and `retention_threshold` must be finite numbers from 0 through 1, and
-`size_bias` must be finite and positive. Configurations and per-call overrides
+and `retention_threshold` must be finite numbers from 0 through 1.
+Configurations and per-call overrides
 reject booleans, strings, nulls, and nonfinite values without mutating caller
 configuration.
 
@@ -307,7 +311,7 @@ print(result.budget_met, result.tokens_after)
 The budget loop first measures the caller's normal compression settings and
 stops if they fit. Only an over-budget result triggers escalation.
 Budget retries adjust the default text compressor through
-`CompressConfig.text_keep_ratio` as well as JSON adaptive sizing. The text keep
+`CompressConfig.text_keep_ratio`. JSON matrices remain lossless. The text keep
 ratio applies to the whole document, with no implicit 50-sentence ceiling. Direct
 `TextCompressor` users can opt into a cap with `max_sentences=50`; query evidence
 can exceed that cap. `TextCompressor(keep_ratio=1.0)` without a cap returns the
@@ -381,8 +385,7 @@ values, attribute order, element order, and repeated elements. Raw-text and
 RCDATA bodies (including script/style/textarea content) remain untouched.
 Candidates must preserve parser events and strictly save tokens; otherwise the
 original passes through. Validation uses Python's HTML parser, not browser
-execution or a full HTML5 DOM model. Legacy HTML near-deduplication options
-remain accepted but no longer delete elements or rewrite attribute values.
+execution or a full HTML5 DOM model. HTML deduplication options have been removed.
 
 Historical plain `text`, `input_text`, and `output_text` blocks use the same
 compression path as scalar text. Block order, images, tool-result blocks, and
@@ -507,7 +510,7 @@ options as the installed `legroom` executable. For example, run
 `python -m legroom expand packed.json -o restored.patch`.
 
 ```bash
-echo '[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi!"}]' | legroom
+echo '[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi!"}]' | legroom compress
 ```
 
 For an explicit conversation-token target:
@@ -942,16 +945,15 @@ unless the typed role is explicitly changed. Missing `content`,
 `null`, empty text, and block payloads retain their shapes through compression,
 thinking compaction, and cross-turn deduplication, including when risk restoration
 is disabled. Each enabled
-pipeline phase then follows the same `analyze → propose → validate → apply`
-contract. Results include `metadata["phase_reports"]` with phase status, token
+pipeline phase runs one transform followed by central validation. Results include `metadata["phase_reports"]` with phase status, token
 delta, protected spans, reversibility, latency, confidence, failures, and
 phase-specific metadata. Phase execution uses isolated message copies, including
 nested provider payloads. Rejected or failed transforms return the unchanged
 input even if a phase mutated its working messages before failing. Strict mode
 still raises the phase error while preserving caller-owned messages. This
 message rollback does not undo a custom phase's external side effects.
-The runner checks proposal and applied message containers and includes final
-token accounting in that failure boundary. Malformed outputs or payloads that
+The runner checks the transformed message container and includes final token
+accounting in that failure boundary. Malformed outputs or payloads that
 cannot be counted produce a failed phase report and restore the input; strict
 mode raises the original error. Provider extension fields remain unrestricted.
 At commit time, `message:N` protected spans must remain exact. Count-preserving
@@ -1435,8 +1437,7 @@ YAML compression is conservative: comments, scalar values and styles, explicit
 tags, anchors, duplicate keys, list order, and document boundaries survive.
 Only whitespace candidates with an identical YAML scanner token stream and a
 strict token saving are accepted; malformed input passes through unchanged.
-Legacy YAML sorting, truncation, and approximate deduplication options remain
-accepted for compatibility but no longer perform destructive transformations.
+YAML sorting, truncation, and approximate deduplication options have been removed.
 
 ### Opt-in paired model-answer replay
 

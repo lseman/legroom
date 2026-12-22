@@ -123,18 +123,13 @@ class TestAggressivenessApplication:
         cfg = CompressConfig()
         bc = BudgetCompressor()
         adj = bc._apply_aggressiveness(cfg, 0.0)
-        # Defaults have shifted (task 1): adaptive_sizing is now True
         assert adj.retention_threshold == 0.5
-        assert adj.size_bias == 1.0
-        assert adj.adaptive_sizing is True  # was False before task 1
 
     def test_high_aggressiveness_increases_compression(self):
         cfg = CompressConfig()
         bc = BudgetCompressor()
         adj = bc._apply_aggressiveness(cfg, 0.8)
         assert adj.retention_threshold > 0.5
-        assert adj.size_bias < 1.0
-        assert adj.adaptive_sizing is True
         assert adj.min_compression_ratio < 0.15
 
     def test_aggressiveness_clamped_to_max(self):
@@ -142,7 +137,6 @@ class TestAggressivenessApplication:
         bc = BudgetCompressor()
         adj = bc._apply_aggressiveness(cfg, 1.0)
         assert adj.retention_threshold >= 0.1
-        assert adj.size_bias >= 0.3
         assert adj.min_compression_ratio >= 0.0
 
 
@@ -300,7 +294,7 @@ def test_retries_use_original_evidence_and_keep_best_candidate(monkeypatch):
 
 def test_aggressiveness_preserves_paths_and_stricter_caller_settings():
     config = CompressConfig(
-        text_keep_ratio=0.2, retention_threshold=0.15, size_bias=0.2,
+        text_keep_ratio=0.2, retention_threshold=0.15,
         min_compression_ratio=0.01, ml_model_path="custom.onnx",
         ml_tokenizer_path="custom.json", semantic_dedup_model_path="semantic.onnx",
     )
@@ -310,7 +304,6 @@ def test_aggressiveness_preserves_paths_and_stricter_caller_settings():
     assert adjusted.semantic_dedup_model_path == config.semantic_dedup_model_path
     assert adjusted.text_keep_ratio < config.text_keep_ratio
     assert adjusted.retention_threshold >= config.retention_threshold
-    assert adjusted.size_bias <= config.size_bias
     assert adjusted.min_compression_ratio <= config.min_compression_ratio
 
 
@@ -466,7 +459,7 @@ def test_budget_path_rejects_unknown_overrides_without_mutating_config():
         compress_with_budget([], **{'__dict__': {}})
 
 
-@pytest.mark.parametrize('name', ['text_keep_ratio', 'retention_threshold', 'size_bias'])
+@pytest.mark.parametrize('name', ['text_keep_ratio', 'retention_threshold'])
 @pytest.mark.parametrize('value', [True, '0.5', None, float('nan'), float('inf'), -float('inf'), 10**400])
 @pytest.mark.parametrize('override', [False, True])
 def test_budget_rejects_invalid_retry_controls_before_work(monkeypatch, name, value, override):
@@ -493,7 +486,6 @@ def test_budget_rejects_invalid_retry_controls_before_work(monkeypatch, name, va
 @pytest.mark.parametrize('name,value', [
     ('text_keep_ratio', -0.1), ('text_keep_ratio', 1.1),
     ('retention_threshold', -0.1), ('retention_threshold', 1.1),
-    ('size_bias', 0), ('size_bias', -0.1),
 ])
 def test_budget_rejects_out_of_range_retry_controls(name, value):
     with pytest.raises(ValueError, match=name):

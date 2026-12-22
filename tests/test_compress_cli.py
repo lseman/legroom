@@ -43,15 +43,23 @@ def test_cli_reports_unmet_budget_with_exact_protected_messages(monkeypatch, cap
     assert "budget unmet" in output["warnings"][-1]
 
 
-def test_cli_default_command_uses_legacy_output_shape(monkeypatch, capsys):
+def test_cli_compress_output_shape(monkeypatch, capsys):
     _input(monkeypatch, [{"role": "user", "content": "Hello"}])
-    monkeypatch.setattr(sys, "argv", ["legroom"])
+    monkeypatch.setattr(sys, "argv", ["legroom", "compress"])
     main()
     output = json.loads(capsys.readouterr().out)
     assert set(output) == {
         "messages", "tokens_before", "tokens_after", "tokens_saved",
         "transforms_applied", "warnings",
     }
+
+
+def test_cli_requires_an_explicit_subcommand(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["legroom"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "command" in capsys.readouterr().err
 
 
 def test_cli_budget_file_output_and_iteration_limit(tmp_path, monkeypatch):

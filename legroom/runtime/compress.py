@@ -63,8 +63,6 @@ def compress(
         ccr_enabled=cfg.ccr_enabled,
         output_shaping=cfg.output_shaping,
         verbosity_level=cfg.verbosity_level,
-        adaptive_sizing=cfg.adaptive_sizing,
-        size_bias=cfg.size_bias,
         text_keep_ratio=cfg.text_keep_ratio,
         text_selection_strategy=cfg.text_selection_strategy,
         ml_compress_enabled=cfg.ml_compress_enabled,
@@ -101,14 +99,4 @@ def compress(
     if shared_prefix_cache is not None:
         pipeline._stable_prefix_cache = shared_prefix_cache
 
-    result = pipeline.apply(messages, model=model, config=cfg)
-
-    return CompressResult(
-        messages=result.messages,
-        tokens_before=result.tokens_before,
-        tokens_after=result.tokens_after,
-        tokens_saved=result.tokens_before - result.tokens_after,
-        transforms_applied=result.transforms_applied,
-        warnings=result.warnings,
-        metadata=result.metadata,
-    )
+    return pipeline.apply(messages, model=model, config=cfg)

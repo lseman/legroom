@@ -88,14 +88,9 @@ class HTMLCompressor:
     """Compact only opening-tag syntax, validated against parser events.
 
     Text nodes (including whitespace), comments, script/style bodies, attribute
-    values/order, and element multiplicity survive. Legacy deduplication options
-    remain accepted but do not remove elements. Validation uses Python's HTML
+    values/order, and element multiplicity survive. Validation uses Python's HTML
     parser, not browser execution or a full HTML5 DOM implementation.
     """
-
-    def __init__(self, min_elements_for_dedup: int = 3, near_dup_threshold: float = 0.85) -> None:
-        self.min_elements_for_dedup = min_elements_for_dedup
-        self.near_dup_threshold = near_dup_threshold
 
     def compress(self, content: str, source_hint: str = "html", model: str = "gpt-4o") -> CompressOutput:
         before = count_tokens(content, model)

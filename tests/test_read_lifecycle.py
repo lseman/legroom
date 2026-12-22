@@ -682,7 +682,6 @@ def test_native_responses_read_lifecycle_retrieval_and_fresh_protection():
     from legroom.ccr.tool_injection import CCRToolInjector
     from legroom.runtime.pipeline import (
         _restore_read_results,
-        _restore_read_results_no_risk,
         _snapshot_read_results,
     )
 
@@ -707,8 +706,7 @@ def test_native_responses_read_lifecycle_retrieval_and_fresh_protection():
     assert CCRToolInjector().scan_for_markers(result.messages, store=store) == result.ccr_hashes
     snapshots = _snapshot_read_results(result.messages, result.fresh_tool_call_ids)
     candidate = [*result.messages[:3], {**messages[3], 'output': 'corrupted'}, messages[4]]
-    for restore in (_restore_read_results, _restore_read_results_no_risk):
-        assert restore(candidate, snapshots)[3] == messages[3]
+    assert _restore_read_results(candidate, snapshots)[3] == messages[3]
     pipeline = compress(messages, config=CompressConfig(
         protect_recent=0, compress_enabled=False, min_read_lifecycle_bytes=1,
     ), compression_store=store)

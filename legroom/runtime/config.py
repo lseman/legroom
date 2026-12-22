@@ -43,10 +43,6 @@ class CompressConfig:
     # Bias JSON arrays toward the latest user message and preserve matching
     # plain-text sentences before filling the remaining compression budget.
     query_aware: bool = True
-    # Use compute_optimal_k (SimHash near-dup + Kneedle) to skip summarizing
-    # JSON array groups that turn out to be too diverse to benefit from it.
-    adaptive_sizing: bool = True
-    size_bias: float = 1.0
     # Fraction of plain-text sentences retained, before query-evidence protection.
     text_keep_ratio: float = 0.5
     # Experimental bounded redundancy-aware sentence selection.
@@ -102,7 +98,6 @@ class CompressConfig:
     risk_policy_enabled: bool = True
     # Phase names disabled by an external calibration controller.
     disabled_phases: tuple[str, ...] = ()
-    # Phase names disabled by an external calibration controller.
     # LLM-powered text summarization for deep context compression.
     # Uses an OpenAI-compatible API to generate compressed summaries.
     # Falls back to TF-IDF TextCompressor when the API is unavailable.

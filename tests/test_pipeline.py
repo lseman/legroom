@@ -7,13 +7,9 @@ from legroom import (
     ContentRouter,
     DedupBlock,
     LosslessResult,
-    SmartCrusher,
-    SmartCrusherConfig,
     TransformPipeline,
     compact_lossless,
     compress,
-    compute_optimal_k,
-    count_unique_simhash,
     dedup_blocks,
     route_embedded_json,
 )
@@ -509,52 +505,6 @@ def test_lossless_roundtrip():
     result = compact_lossless(text)
     if result.compressed_size < result.original_size:
         assert len(result.compressed) > 0
-
-
-def test_adaptive_sizer_identical_items():
-    """Nearly identical items (few distinct variants) should result in low K."""
-    items = [{"status": "ok", "value": "x" * 50} for _ in range(100)]
-    item_strs = [json.dumps(item) for item in items]
-    k = compute_optimal_k(item_strs, bias=0.7)
-    assert k <= 50
-
-
-def test_adaptive_sizer_unique_items():
-    """All unique items should result in higher K."""
-    items = [{"id": i, "value": f"unique_{i}_" + "x" * 50} for i in range(50)]
-    item_strs = [json.dumps(item) for i, item in enumerate(items)]
-    k = compute_optimal_k(item_strs, bias=1.5, min_k=5)
-    assert k >= 5
-
-
-def test_adaptive_sizer_small_input():
-    """Small input should return all items."""
-    items = ["a", "b", "c"]
-    k = compute_optimal_k(items)
-    assert k == 3
-
-
-def test_adaptive_sizer_simhash():
-    """Simhash should detect near-duplicates."""
-    items = [
-        "this is a very similar sentence with different words",
-        "this is a very similar sentence with other different words",
-        "this is a very similar sentence with completely different words",
-        "completely different topic entirely",
-    ]
-    unique = count_unique_simhash(items)
-    assert unique <= len(items)
-
-
-def test_adaptive_sizer_in_smart_crusher():
-    """SmartCrusher should use adaptive sizing by default."""
-    config = SmartCrusherConfig(max_items=100, adaptive_sizing=True, size_bias=1.0)
-    crusher = SmartCrusher(config)
-
-    # Create JSON with many identical items
-    data = [{"type": "result", "score": 0.5, "padding": "x" * 20} for _ in range(50)]
-    output = crusher.compress(json.dumps(data, indent=2), "test")
-    assert output.tokens_saved >= 0
 
 
 def test_pipeline_with_all_new_modules():

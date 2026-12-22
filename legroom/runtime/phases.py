@@ -7,7 +7,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from math import copysign
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from ..analysis.tokenizer import count_tokens_messages
 
@@ -22,23 +22,10 @@ class PhaseContext:
 
 
 @dataclass(frozen=True)
-class PhaseAnalysis:
-    tokens_before: int
-    message_count: int
-    protected_spans: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class PhaseProposal:
     messages: Messages
     metadata: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class PhaseValidation:
-    accepted: bool
-    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,75 +50,20 @@ class PhaseOutcome:
     warnings: tuple[str, ...] = ()
 
 
-class CompressionPhase(Protocol):
-    """Deep interface implemented by every compression phase adapter."""
+@dataclass(frozen=True)
+class CallablePhase:
+    """A transform and the validation policy for its proposed messages."""
 
     name: str
-    reversible: bool
-    confidence: float
+    transform: Callable[[Messages], Messages | PhaseProposal]
+    reversible: bool = False
+    confidence: float = 1.0
+    preserve_message_count: bool = True
+    allow_inflation: bool = False
 
-    def analyze(self, messages: Messages, context: PhaseContext) -> PhaseAnalysis: ...
-
-    def propose(
-        self, messages: Messages, context: PhaseContext, analysis: PhaseAnalysis
-    ) -> PhaseProposal: ...
-
-    def validate(
-        self, original: Messages, proposal: PhaseProposal, context: PhaseContext
-    ) -> PhaseValidation: ...
-
-    def apply(self, proposal: PhaseProposal) -> Messages: ...
-
-
-class CallablePhase:
-    """Adapter that brings existing transformation functions behind the contract."""
-
-    def __init__(
-        self,
-        name: str,
-        transform: Callable[[Messages], Messages | PhaseProposal],
-        *,
-        reversible: bool = False,
-        confidence: float = 1.0,
-        preserve_message_count: bool = True,
-        allow_inflation: bool = False,
-    ) -> None:
-        if not 0.0 <= confidence <= 1.0:
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be between 0 and 1")
-        self.name = name
-        self.reversible = reversible
-        self.confidence = confidence
-        self._transform = transform
-        self._preserve_message_count = preserve_message_count
-        self._allow_inflation = allow_inflation
-
-    def analyze(self, messages: Messages, context: PhaseContext) -> PhaseAnalysis:
-        return PhaseAnalysis(
-            count_tokens_messages(messages, context.model),
-            len(messages),
-            context.protected_spans,
-        )
-
-    def propose(
-        self, messages: Messages, context: PhaseContext, analysis: PhaseAnalysis
-    ) -> PhaseProposal:
-        proposed = self._transform(messages)
-        return proposed if isinstance(proposed, PhaseProposal) else PhaseProposal(proposed)
-
-    def validate(
-        self, original: Messages, proposal: PhaseProposal, context: PhaseContext
-    ) -> PhaseValidation:
-        if self._preserve_message_count and len(proposal.messages) != len(original):
-            return PhaseValidation(False, "message count changed")
-        if not self._allow_inflation:
-            before = count_tokens_messages(original, context.model)
-            after = count_tokens_messages(proposal.messages, context.model)
-            if after > before:
-                return PhaseValidation(False, "token count increased")
-        return PhaseValidation(True)
-
-    def apply(self, proposal: PhaseProposal) -> Messages:
-        return proposal.messages
 
 
 def _validate_message_shape(messages: Messages) -> None:
@@ -206,43 +138,40 @@ def _protected_tool_error(original: Messages, output: Messages, context: PhaseCo
 
 
 class PhaseRunner:
-    """Executes the analyze → propose → validate → apply lifecycle."""
+    """Run one transform, validate its result, and report or roll back."""
 
     def __init__(self, *, strict: bool = False) -> None:
         self.strict = strict
 
     def run(
-        self, phase: CompressionPhase, messages: Messages, context: PhaseContext
+        self, phase: CallablePhase, messages: Messages, context: PhaseContext
     ) -> PhaseOutcome:
         started = time.perf_counter()
         tokens_before = count_tokens_messages(messages, context.model)
         try:
-            # Phase implementations may mutate nested provider payloads. Keep
-            # both their working input and validation baseline separate from
-            # caller-owned messages so rejection/exception rollback is real.
-            baseline = deepcopy(messages)
-            working = deepcopy(messages)
-            analysis = phase.analyze(working, context)
-            proposal = phase.propose(working, context, analysis)
-            _validate_message_shape(proposal.messages)
-            validation = phase.validate(baseline, proposal, context)
-            if validation.accepted:
-                output = phase.apply(proposal)
-                _validate_message_shape(output)
+            # Transforms receive an isolated input; the original remains the
+            # baseline for validation and rollback, including nested payloads.
+            proposed = phase.transform(deepcopy(messages))
+            proposal = proposed if isinstance(proposed, PhaseProposal) else PhaseProposal(proposed)
+            output = proposal.messages
+            _validate_message_shape(output)
+            tokens_after = count_tokens_messages(output, context.model)
+            error = None
+            if phase.preserve_message_count and len(output) != len(messages):
+                error = "message count changed"
+            elif not phase.allow_inflation and tokens_after > tokens_before:
+                error = "token count increased"
+            else:
                 error = (_protected_message_error(messages, output, context)
                          or _protected_tool_error(messages, output, context))
-                if error is not None:
-                    output = messages
-                    status: PhaseStatus = "rejected"
-                else:
-                    status = "skipped" if _same_value(output, messages) else "applied"
-            else:
+            if error is not None:
                 output = messages
-                status = "rejected"
-                error = validation.reason
+                tokens_after = tokens_before
+                status: PhaseStatus = "rejected"
+            else:
+                status = "skipped" if _same_value(output, messages) else "applied"
             warnings = proposal.warnings
             metadata = proposal.metadata
-            tokens_after = count_tokens_messages(output, context.model)
         except Exception as exc:
             if self.strict:
                 raise

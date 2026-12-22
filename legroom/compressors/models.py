@@ -15,7 +15,7 @@ Profiles:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..runtime.config import CompressConfig
 
@@ -30,23 +30,12 @@ class CompressionProfile:
     Attributes:
         protect_recent: Number of recent turns to protect from compression.
             Models with better context retention (Claude) can protect fewer.
-        cache_align_enabled: Whether to normalize UUIDs/timestamps.
-            Always True — this is free and helps all models.
-        thinking_compact_enabled: Strip thinking/reasoning blocks.
-            Always True — reasoning blocks are never useful across turns.
-        adaptive_sizing: Use Kneedle+SimHash for JSON arrays.
-            Always True — already the default.
         min_compression_ratio: Minimum ratio to accept compression.
             Higher for models less resilient to compression.
-        size_bias: Bias for adaptive JSON sizing (lower = more aggressive).
     """
 
     protect_recent: int = 3
-    cache_align_enabled: bool = True
-    thinking_compact_enabled: bool = True
-    adaptive_sizing: bool = True
     min_compression_ratio: float = 0.15
-    size_bias: float = 1.0
 
 
 # Profile definitions.
@@ -130,12 +119,8 @@ def apply_profile(model: str, config: CompressConfig) -> CompressConfig:
     """
     profile = get_profile(model)
 
-    # Only override model-specific knobs; everything else stays as-is.
-    return CompressConfig(
-        **{
-            **config.__dict__,
-            "protect_recent": profile.protect_recent,
-            "min_compression_ratio": profile.min_compression_ratio,
-            "size_bias": profile.size_bias,
-        }
+    return replace(
+        config,
+        protect_recent=profile.protect_recent,
+        min_compression_ratio=profile.min_compression_ratio,
     )

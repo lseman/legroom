@@ -77,14 +77,9 @@ class SequentialNumberNormalizer:
         text: str,
         *,
         backend: str = "openai",
-        protected_indices: set[int] | None = None,
         allow_lossy: bool = False,
     ) -> SeqNormalizeResult:
-        """Preserve source unless lossy display formatting is requested.
-
-        ``protected_indices`` remains accepted for compatibility. No source
-        storage or message-level protection is performed by this utility.
-        """
+        """Preserve source unless lossy display formatting is requested."""
         if not isinstance(allow_lossy, bool):
             raise ValueError("allow_lossy must be boolean")
         if backend != "llama_cpp" or not allow_lossy:

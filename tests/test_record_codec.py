@@ -54,7 +54,7 @@ def test_invalid_record_matrices_rejected(change):
 
 
 def test_record_and_character_limits_checked_before_repeated_expansion():
-    packed = [{'_legroom_records': 1, '_compressed_summary': '1000000 structurally similar items (0 varying fields)',
+    packed = [{'_legroom_records': 2,
                '_count': 1000000, 'policy': 'Exact evidence'}]
     with pytest.raises(ValueError, match='record limit'):
         expand_records(json.dumps(packed), max_records=100)
@@ -66,7 +66,7 @@ def test_record_and_character_limits_checked_before_repeated_expansion():
 
 
 def test_record_decoder_rejects_duplicate_keys_and_precision_loss():
-    tagged = '{"_legroom_records":1,"_compressed_summary":"1 structurally similar items (0 varying fields)","_count":1}'
+    tagged = '{"_legroom_records":2,"_count":1}'
     for literal in ['{"id":1,"id":2}', '1.2345678901234567890123456789', 'NaN']:
         with pytest.raises(ValueError):
             expand_records('[' + tagged + ',' + literal + ']')
@@ -92,16 +92,14 @@ def test_public_record_decoder_restores_full_pipeline_output():
     assert json.loads(expand_records(result.messages[0]['content'])) == rows
 
 
-def test_version_one_record_artifacts_remain_decodable():
+def test_version_one_record_artifacts_are_rejected():
     legacy = [{
         'policy': 'Exact original evidence.', '_legroom_records': 1,
         '_compressed_summary': '2 structurally similar items (2 varying fields)',
         '_keys': ['id', 'active'], '_values': [[1, True], [2, False]],
     }]
-    assert json.loads(expand_records(json.dumps(legacy))) == [
-        {'policy': 'Exact original evidence.', 'id': 1, 'active': True},
-        {'policy': 'Exact original evidence.', 'id': 2, 'active': False},
-    ]
+    with pytest.raises(ValueError, match='unsupported record encoding version'):
+        expand_records(json.dumps(legacy))
 
 
 def test_version_two_omits_redundant_prose_and_reconstructs_counts():
@@ -118,13 +116,13 @@ def test_version_two_omits_redundant_prose_and_reconstructs_counts():
 
 def test_mixed_record_encoding_versions_preserve_original_order():
     encoded = [
-        {'_legroom_records': 1, '_compressed_summary': '2 structurally similar items (1 varying fields)',
-         'policy': 'v1', '_keys': ['id'], '_values': [[1], [2]]},
+        {'_legroom_records': 2, '_count': 2,
+         'policy': 'matrix', '_keys': ['id'], '_values': [[1], [2]]},
         {'literal': True},
         {'_legroom_records': 2, '_count': 3, 'policy': 'v2'},
     ]
     assert json.loads(expand_records(json.dumps(encoded))) == [
-        {'policy': 'v1', 'id': 1}, {'policy': 'v1', 'id': 2}, {'literal': True},
+        {'policy': 'matrix', 'id': 1}, {'policy': 'matrix', 'id': 2}, {'literal': True},
         {'policy': 'v2'}, {'policy': 'v2'}, {'policy': 'v2'},
     ]
 

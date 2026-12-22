@@ -21,7 +21,7 @@ from .log_compressor import LogCompressor
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
-from .smart_crusher import SmartCrusher, SmartCrusherConfig
+from .smart_crusher import SmartCrusher
 from .text_compressor import TextCompressor
 from .yaml_compressor import YAMLCompressor
 
@@ -97,10 +97,7 @@ class ContentRouter:
 
     def __init__(
         self,
-        max_items: int = 50,
         cache_size: int = 512,
-        adaptive_sizing: bool = False,
-        size_bias: float = 1.0,
         ml_compress_enabled: bool = False,
         ml_model_path: str | None = None,
         ml_tokenizer_path: str | None = None,
@@ -116,13 +113,7 @@ class ContentRouter:
         text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
         self._detector = ContentDetector()
-        self._crusher = SmartCrusher(
-            SmartCrusherConfig(
-                max_items=max_items,
-                adaptive_sizing=adaptive_sizing,
-                size_bias=size_bias,
-            )
-        )
+        self._crusher = SmartCrusher()
         self._log_compressor = LogCompressor()
         self._search_compressor = SearchCompressor()
         self._code_compressor = CodeCompressor()

@@ -470,7 +470,7 @@ def test_native_numeric_query_preserves_archived_evidence_in_text_and_pipeline()
     messages = [{'role': 'tool', 'tool_call_id': 'archive', 'content': source},
                 {'role': 'user', 'content': question}]
     result = compress(messages, config=CompressConfig(
-        protect_recent=0, ccr_enabled=False, adaptive_sizing=False,
+        protect_recent=0, ccr_enabled=False,
         text_keep_ratio=0.1, cross_turn_dedup_enabled=False,
     ))
     assert evidence in result.messages[0]['content']

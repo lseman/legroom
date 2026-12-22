@@ -255,15 +255,14 @@ def test_malformed_proposal_fails_open_even_when_inflation_allowed():
     assert outcome.report.token_delta == 0
 
 
-def test_invalid_apply_result_fails_open_and_strict_mode_raises():
+def test_invalid_transform_result_fails_open_and_strict_mode_raises():
     import pytest
 
-    class InvalidApply(CallablePhase):
-        def apply(self, proposal):
-            return {"role": "assistant", "content": "wrong container"}
+    def invalid(current):
+        return {"role": "assistant", "content": "wrong container"}
 
     messages = [{"role": "assistant", "content": "source"}]
-    phase = InvalidApply("bad_apply", lambda current: current)
+    phase = CallablePhase("bad_transform", invalid)
     outcome = PhaseRunner().run(phase, messages, PhaseContext("gpt-4o"))
     assert outcome.messages == messages
     assert outcome.report.status == "failed"
@@ -272,12 +271,11 @@ def test_invalid_apply_result_fails_open_and_strict_mode_raises():
 
 
 def test_final_token_accounting_failure_rolls_back():
-    class UnserializableApply(CallablePhase):
-        def apply(self, proposal):
-            return [{"role": "assistant", "content": [{"type": "opaque", "data": object()}]}]
+    def unserializable(current):
+        return [{"role": "assistant", "content": [{"type": "opaque", "data": object()}]}]
 
     messages = [{"role": "assistant", "content": "source"}]
-    phase = UnserializableApply("invalid_payload", lambda current: current)
+    phase = CallablePhase("invalid_payload", unserializable)
     outcome = PhaseRunner().run(phase, messages, PhaseContext("gpt-4o"))
     assert outcome.messages == messages
     assert outcome.report.status == "failed"
@@ -322,15 +320,14 @@ def test_protected_message_insertion_preserves_occurrences_and_order():
     assert outcome.messages == duplicate
 
 
-def test_custom_apply_cannot_bypass_protected_message_check():
-    class RewritingApply(CallablePhase):
-        def apply(self, proposal):
-            proposal.messages[0]["content"] = "rewritten"
-            return proposal.messages
+def test_in_place_transform_cannot_bypass_protected_message_check():
+    def rewrite(current):
+        current[0]["content"] = "rewritten"
+        return current
 
     messages = [{"role": "system", "content": "trusted policy"}]
     outcome = PhaseRunner().run(
-        RewritingApply("late_rewrite", lambda current: current), messages,
+        CallablePhase("rewrite", rewrite), messages,
         PhaseContext("gpt-4o", ("message:0",)),
     )
     assert outcome.report.status == "rejected"

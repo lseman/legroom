@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -20,8 +21,15 @@ class CachePricing:
     cache_read: float = 0.0
 
     def __post_init__(self) -> None:
-        if min(self.uncached_input, self.cache_write, self.cache_read) < 0:
-            raise ValueError("cache prices must be non-negative")
+        for value in (self.uncached_input, self.cache_write, self.cache_read):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError("cache prices must be finite non-negative numbers")
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ValueError("cache prices must be finite non-negative numbers")
 
 
 @dataclass(frozen=True)

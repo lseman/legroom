@@ -169,7 +169,7 @@ class BudgetCompressor:
                 setattr(base_config, key, value)
         pipeline_kwargs = {k: v for k, v in kwargs.items() if k not in CompressConfig.__dataclass_fields__}
 
-        for name in ("text_keep_ratio", "retention_threshold", "size_bias"):
+        for name in ("text_keep_ratio", "retention_threshold"):
             value = getattr(base_config, name)
             try:
                 finite = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -177,10 +177,7 @@ class BudgetCompressor:
                 finite = False
             if not finite:
                 raise ValueError(f"{name} must be a finite number")
-            if name == "size_bias":
-                if value <= 0:
-                    raise ValueError("size_bias must be positive")
-            elif not 0 <= value <= 1:
+            if not 0 <= value <= 1:
                 raise ValueError(f"{name} must be between 0 and 1")
 
         tokens_before = count_tokens_messages(messages, model)
@@ -326,13 +323,6 @@ class BudgetCompressor:
         # own control rather than a threshold only used by optional ML models.
         adjusted.text_keep_ratio = min(config.text_keep_ratio, max(1e-6, config.text_keep_ratio * (1 - 0.9 * aggressiveness)))
         adjusted.retention_threshold = max(config.retention_threshold, config.retention_threshold + (0.95 - config.retention_threshold) * aggressiveness)
-
-        # SmartCrusher: reduce max_items proportionally
-        # We pass this through size_bias as a proxy for aggressiveness
-        adjusted.size_bias = min(config.size_bias, max(0.3, config.size_bias * (1 - aggressiveness * 0.7)))
-
-        # Enable adaptive sizing if not already enabled
-        adjusted.adaptive_sizing = True
 
         # Lower min_compression_ratio to accept more aggressive compression
         adjusted.min_compression_ratio = max(0.0, config.min_compression_ratio * (1 - aggressiveness * 0.67))

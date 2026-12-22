@@ -127,7 +127,7 @@ def test_packed_csv_round_trips_complete_cells_order_and_duplicate_counts():
     rows = [[fixed, "ALPHA" if i % 2 else "alpha", "001234.45000000000000001", f"entry_{i}, quoted \"value\"\r\n東京"] for i in range(20)]
     rows[7:7] = [rows[6], rows[6], rows[6]]
     content = _table_text(header, rows)
-    result = CSVCompressor(max_value_chars=5, max_unique_samples=1).compress(content)
+    result = CSVCompressor().compress(content)
     assert result.tokens_saved > 0
     assert result.metadata["representation"] == "matrix_v1"
     assert _records(expand_table(result.compressed)) == [header, *rows]

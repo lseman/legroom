@@ -59,13 +59,13 @@ def test_quality_state_round_trips_unknown_and_zero_scores(tmp_path):
     assert stats.avg_quality == 0
 
 
-def test_legacy_state_does_not_restore_unverifiable_perfect_scores(tmp_path):
+def test_legacy_state_is_discarded(tmp_path):
     path = tmp_path / "legacy.json"
     record = {"strategy": "text", "content_type": "text", "ratio": 0.5,
               "success": True, "quality_score": 1.0}
     path.write_text(json.dumps({"outcomes": {"text:text": [record]}, "global_outcomes": [record]}))
     calibration = CompressionCalibration(output_path=str(path))
-    assert calibration.get_global_stats().sample_count == 1
+    assert calibration.get_global_stats().sample_count == 0
     assert calibration.get_global_stats().avg_quality is None
 
 

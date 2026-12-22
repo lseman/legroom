@@ -45,7 +45,7 @@ from ..compressors.token_boundary_aligner import TokenBoundaryAligner
 from ..compressors.token_normalizer import TokenNormalizer
 from ..compressors.tool_schema_compressor import ToolSchemaCompressor
 from ..output.shaper import OutputShaper
-from .config import CompressConfig
+from .config import CompressConfig, CompressResult
 from .phases import CallablePhase, PhaseContext, PhaseProposal, PhaseRunner
 from .prefix_kv_cache import PrefixKVCache, PrefixKVResult
 from .risk_policy import RiskAssessment, RiskPolicy
@@ -111,97 +111,6 @@ def _restore_read_results(
                 restored.append({**msg, "content": blocks})
                 continue
         restored.append(msg)
-    return restored
-
-
-def _restore_read_results_no_risk(
-    messages: list[dict[str, Any]], snapshots: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Restore fresh Read payloads without risk-policy restoration.
-
-    Like ``_restore_read_results`` but does NOT call ``restore_policy``.
-    Used for non-destructive phases (json_canonicalization, sequential
-    normalization) whose output should not be overwritten by the
-    risk-policy restoration that protects against compression.
-    """
-    if not snapshots:
-        return messages
-
-    restored: list[dict[str, Any]] = []
-    for msg in messages:
-        if msg.get("type") == "function_call_output" and isinstance(msg.get("call_id"), str) and msg.get("call_id") in snapshots:
-            restored.append({**msg, "output": deepcopy(snapshots[msg["call_id"]])})
-            continue
-        tool_call_id = msg.get("tool_call_id")
-        if msg.get("role") == "tool" and tool_call_id in snapshots:
-            restored.append({**msg, "content": deepcopy(snapshots[tool_call_id])})
-            continue
-
-        content = msg.get("content")
-        if isinstance(content, list):
-            blocks: list[Any] = []
-            changed = False
-            for block in content:
-                if isinstance(block, dict) and block.get("tool_use_id") in snapshots:
-                    blocks.append({**block, "content": deepcopy(snapshots[block["tool_use_id"]])})
-                    changed = True
-                else:
-                    blocks.append(block)
-            if changed:
-                restored.append({**msg, "content": blocks})
-                continue
-        restored.append(msg)
-    return restored
-
-
-def _preserve_phase_safe(
-    before: list[dict[str, Any]],
-    candidate: list[dict[str, Any]],
-    fresh_read_snapshots: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Restore only content that was actually modified by the current phase.
-
-    Unlike ``preserve_reads``, this does NOT blindly restore protected
-    messages from their original state (before ALL phases). Instead it
-    compares the candidate output against what was passed INTO this phase,
-    and only restores content at protected indices if the current phase
-    actually changed it WITHOUT saving tokens.
-
-    This prevents prior non-destructive phases (json canonicalization,
-    sequential number normalization) from being overwritten by the
-    risk-policy restoration that the compression phase applies, while
-    still allowing compression to take effect when it actually saves
-    tokens.
-
-    Fresh Read payloads are still restored from snapshots regardless.
-    """
-    from ..analysis.tokenizer import count_tokens_messages
-
-    restored = _restore_read_results(candidate, fresh_read_snapshots)
-
-    # Only restore protected indices if the candidate changed them
-    # compared to what was passed INTO this phase, AND the compression
-    # did not save tokens (i.e. it made things worse or stayed the same).
-    for i, (pre, cand) in enumerate(zip(before, restored, strict=False)):
-        pre_content = pre.get("content", "")
-        cand_content = cand.get("content", "")
-        if pre_content == cand_content:
-            # This phase did NOT modify this message — keep it as-is.
-            # This preserves content modified by prior phases.
-            pass
-        else:
-            # This phase modified this message. Check if compression
-            # saved tokens. If it did, keep the compressed output.
-            # If it didn't, restore the pre-phase content.
-            pre_tokens = count_tokens_messages([{"role": "user", "content": pre_content}], "gpt-4o")
-            cand_tokens = count_tokens_messages([{"role": "user", "content": cand_content}], "gpt-4o")
-            if cand_tokens < pre_tokens:
-                # Compression saved tokens — keep it.
-                pass
-            else:
-                # Compression didn't save tokens — restore pre-phase content.
-                restored[i] = {**cand, "content": deepcopy(pre_content)}
-
     return restored
 
 
@@ -311,8 +220,6 @@ class CompressPhase:
     def __init__(
         self,
         cache: ContentHashCache | None = None,
-        adaptive_sizing: bool = False,
-        size_bias: float = 1.0,
         ml_compress_enabled: bool = False,
         ml_model_path: str | None = None,
         ml_tokenizer_path: str | None = None,
@@ -333,8 +240,6 @@ class CompressPhase:
         text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
     ) -> None:
         self._router = ContentRouter(
-            adaptive_sizing=adaptive_sizing,
-            size_bias=size_bias,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -535,26 +440,6 @@ class ThinkingCompactor:
         return result
 
 
-class TransformResult:
-    """Result from the transform pipeline."""
-
-    def __init__(
-        self,
-        messages: list[dict[str, Any]],
-        tokens_before: int,
-        tokens_after: int,
-        transforms_applied: list[str],
-        warnings: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        self.messages = messages
-        self.tokens_before = tokens_before
-        self.tokens_after = tokens_after
-        self.transforms_applied = transforms_applied
-        self.warnings = warnings or []
-        self.metadata = metadata or {}
-
-
 class TransformPipeline:
     """Full compression pipeline orchestrating all transforms."""
 
@@ -567,8 +452,6 @@ class TransformPipeline:
         ccr_enabled: bool = True,
         output_shaping: bool = False,
         verbosity_level: int = 2,
-        adaptive_sizing: bool = False,
-        size_bias: float = 1.0,
         ml_compress_enabled: bool = False,
         ml_model_path: str | None = None,
         ml_tokenizer_path: str | None = None,
@@ -619,8 +502,6 @@ class TransformPipeline:
             else None
         )
         self.compressor = CompressPhase(
-            adaptive_sizing=adaptive_sizing,
-            size_bias=size_bias,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -696,33 +577,6 @@ class TransformPipeline:
             else None
         )
 
-    def _compute_prefix_key(
-        self, messages: list[dict[str, Any]], model: str
-    ) -> str:
-        """Compute a stable key for the prefix portion of messages."""
-        return StablePrefixCache.__module__.replace(".stable_prefix", "")
-
-    def _compress_standalone(
-        self, messages: list[dict[str, Any]], model: str
-    ) -> list[dict[str, Any]]:
-        """Compress a standalone message list without prefix caching.
-
-        This is the compress_fn callback passed to StablePrefixCache.
-        It runs the same compression pipeline (align → compress) but
-        without the prefix cache layer, producing a deterministic
-        compressed output for the given messages.
-        """
-        # Run cache alignment if enabled
-        aligned = self.cache_aligner.apply(messages) if self.cache_align_enabled else messages
-
-        # Run compression
-        if self.compress_enabled:
-            compressed = self.compressor.apply(aligned, config=CompressConfig(), model=model)
-        else:
-            compressed = aligned
-
-        return compressed
-
     def _run_phase(
         self,
         *,
@@ -790,11 +644,11 @@ class TransformPipeline:
         messages: list[dict[str, Any]],
         model: str = "gpt-4o",
         config: CompressConfig | None = None,
-    ) -> TransformResult:
+    ) -> CompressResult:
         """Run the full compression pipeline on messages."""
         if not messages:
-            return TransformResult(
-                messages=[], tokens_before=0, tokens_after=0, transforms_applied=[]
+            return CompressResult(
+                messages=[], tokens_before=0, tokens_after=0, tokens_saved=0, transforms_applied=[]
             )
 
         tokens_before = count_tokens_messages(messages, model)
@@ -935,7 +789,7 @@ class TransformPipeline:
                 name="output_shaper",
                 transform_name="output_shaper",
                 messages=current_messages,
-                transform=lambda value: _restore_read_results_no_risk(
+                transform=lambda value: _restore_read_results(
                     self.output_shaper.apply(value), fresh_read_snapshots
                 ),
                 model=model,
@@ -946,7 +800,7 @@ class TransformPipeline:
         # Phase 2: Cache alignment
         if self.cache_align_enabled:
             def align(value: list[dict[str, Any]]) -> PhaseProposal:
-                output = _restore_read_results_no_risk(
+                output = _restore_read_results(
                     self.cache_aligner.apply(value), fresh_read_snapshots
                 )
                 return PhaseProposal(output, warnings=tuple(self.cache_aligner.get_warnings()))
@@ -984,7 +838,7 @@ class TransformPipeline:
                 # Use read-only restoration: preserve fresh Read results but
                 # do NOT apply risk-policy restoration, which would undo the
                 # canonicalization the compression phase would later re-apply.
-                output = _restore_read_results_no_risk(result.messages, fresh_read_snapshots)
+                output = _restore_read_results(result.messages, fresh_read_snapshots)
                 warnings: tuple[str, ...] = ()
                 if result.canonicalized_count > 0:
                     warnings = (
@@ -1026,7 +880,7 @@ class TransformPipeline:
 
                 # Use read-only restoration: preserve fresh Read results but
                 # do NOT apply risk-policy restoration.
-                output = _restore_read_results_no_risk(output, fresh_read_snapshots)
+                output = _restore_read_results(output, fresh_read_snapshots)
                 warnings: tuple[str, ...] = ()
                 if token_count > 0:
                     warnings = (
@@ -1066,7 +920,7 @@ class TransformPipeline:
 
                 # Use read-only restoration: preserve fresh Read results but
                 # do NOT apply risk-policy restoration.
-                output = _restore_read_results_no_risk(output, fresh_read_snapshots)
+                output = _restore_read_results(output, fresh_read_snapshots)
                 warnings: tuple[str, ...] = ()
                 if boundary_count > 0:
                     warnings = (
@@ -1105,7 +959,7 @@ class TransformPipeline:
                 dedup_result: SemanticDedupResult = semantic_dedup.dedup(
                     value, model=model
                 )
-                output = _restore_read_results_no_risk(dedup_result.messages, fresh_read_snapshots)
+                output = _restore_read_results(dedup_result.messages, fresh_read_snapshots)
                 warnings = tuple(dedup_result.warnings)
                 if dedup_result.dedup_count > 0:
                     warnings += (
@@ -1148,7 +1002,7 @@ class TransformPipeline:
             kv_optimizer = self._kv_optimizer
             def optimize_kv(value: list[dict[str, Any]]) -> PhaseProposal:
                 kv_result = kv_optimizer.optimize(value, model=model)
-                output = _restore_read_results_no_risk(kv_result.messages, fresh_read_snapshots)
+                output = _restore_read_results(kv_result.messages, fresh_read_snapshots)
                 warnings: tuple[str, ...] = ()
                 if kv_result.prefix_dedup_count > 0 or kv_result.token_boundary_aligned > 0:
                     warnings = (
@@ -1191,8 +1045,7 @@ class TransformPipeline:
                 messages=current_messages,
                 transform=lambda value: risk_policy.restore(
                     current_messages,
-                    _preserve_phase_safe(
-                        current_messages,
+                    _restore_read_results(
                         self.compressor.apply(
                             value, config, model=model,
                             protected_indices=set(risk_assessment.protected_indices) | {
@@ -1274,7 +1127,7 @@ class TransformPipeline:
                         output[i] = {**value[i], "content": block.content}
                 # Use read-only restoration to preserve KV-cache alignment
                 # (sequential normalization) applied by earlier phases.
-                return _restore_read_results_no_risk(output, fresh_read_snapshots)
+                return _restore_read_results(output, fresh_read_snapshots)
 
             current_messages = self._run_phase(
                 name="cross_turn_dedup",
@@ -1302,10 +1155,11 @@ class TransformPipeline:
             }
             if self._stable_prefix_cache is not None:
                 inflation_metadata["prefix_cache"] = self._stable_prefix_cache.to_dict()
-            return TransformResult(
+            return CompressResult(
                 messages=messages,
                 tokens_before=tokens_before,
                 tokens_after=tokens_before,
+                tokens_saved=0,
                 transforms_applied=["inflation_guard"],
                 warnings=self._warnings,
                 metadata=inflation_metadata,
@@ -1360,28 +1214,15 @@ class TransformPipeline:
         if ccr_hashes:
             metadata["ccr_hashes"] = ccr_hashes
 
-        return TransformResult(
+        return CompressResult(
             messages=current_messages,
             tokens_before=tokens_before,
             tokens_after=tokens_after,
+            tokens_saved=tokens_before - tokens_after,
             transforms_applied=self._applied_transforms,
             warnings=self._warnings,
             metadata=metadata,
         )
-
-
-def create_default_pipeline(
-    compress_enabled: bool = True,
-    cache_align_enabled: bool = False,
-) -> TransformPipeline:
-    """Create a default TransformPipeline with sensible settings."""
-    return TransformPipeline(
-        compress_enabled=compress_enabled,
-        cache_align_enabled=cache_align_enabled,
-        ccr_enabled=True,
-        output_shaping=False,
-        verbosity_level=2,
-    )
 
 
 # Pre-compiled regex patterns (compiled once at module load).

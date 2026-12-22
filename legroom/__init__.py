@@ -1,10 +1,12 @@
 """Legroom — Context compression proxy for LLMs."""
 
 from ._version import __version__
+from .analysis.agent_evaluation import AgentEvaluationReport, AgentTrial, evaluate_agent_tasks
 from .analysis.calibration import CalibrationStats, CompressionCalibration, CompressionOutcome
 
 # Analysis utilities
 from .analysis.cross_turn_dedup import DedupBlock, dedup_blocks
+from .analysis.planner import PlannerEstimate, compress_planned
 from .analysis.query_relevance import extract_query_terms, latest_query_terms, query_relevance
 from .analysis.read_lifecycle import (
     ReadLifecycleConfig,
@@ -60,8 +62,6 @@ from .compressors import (
     ToolSchemaCompressResult,
     WhitespaceCanonicalizer,
     compact_lossless,
-    compute_optimal_k,
-    count_unique_simhash,
     expand_diff,
     expand_records,
     expand_table,
@@ -72,16 +72,16 @@ from .compressors import (
 from .proxy import LegroomProxy, ProxyState, RequestEvent, get_dashboard_html
 
 # Pipeline
-from .runtime.compress import CompressResult as CliCompressResult
 from .runtime.compress import compress
 from .runtime.config import CompressConfig, CompressResult
-from .runtime.pipeline import TransformPipeline, TransformResult, create_default_pipeline
+from .runtime.pipeline import TransformPipeline
 
 __all__ = [
+    "AgentEvaluationReport",
+    "AgentTrial",
     "CCRToolInjector",
     "CSVCompressor",
     "CalibrationStats",
-    "CliCompressResult",
     "CodeCompressor",
     "CompressConfig",
     "CompressInput",
@@ -102,6 +102,7 @@ __all__ = [
     "LogCompressor",
     "LosslessResult",
     "MLTextCompressor",
+    "PlannerEstimate",
     "ProxyState",
     "ReadLifecycleConfig",
     "ReadLifecycleResult",
@@ -126,19 +127,17 @@ __all__ = [
     "ToolSchemaCompressResult",
     "ToolSchemaCompressor",
     "TransformPipeline",
-    "TransformResult",
     "WhitespaceCanonicalizer",
     "__version__",
     "classify_reads",
     "compact_lossless",
     "compress",
-    "compute_optimal_k",
-    "count_unique_simhash",
+    "compress_planned",
     "create_ccr_tool_definition",
-    "create_default_pipeline",
     "create_resolution_prompt",
     "create_system_instructions",
     "dedup_blocks",
+    "evaluate_agent_tasks",
     "expand_diff",
     "expand_records",
     "expand_table",

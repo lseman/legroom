@@ -98,13 +98,6 @@ class TestTemplateGrouping:
 
 
 class TestGuards:
-    def test_key_shortening_disabled_skips_template_grouping(self):
-        # Without key shortening the summary would sample (lossy), so
-        # template grouping must not run at all.
-        config = SmartCrusherConfig(key_shortening=False)
-        out = _crush(_orders(8), config)
-        assert len(json.loads(out)) == 8
-
     def test_non_json_input_unchanged(self):
         out = _crush([])
         assert out == "[]"

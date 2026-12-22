@@ -12,20 +12,8 @@ from .compressor_registry import CompressOutput
 class YAMLCompressor:
     """Compact layout without rewriting scalar values or removing comments.
 
-    Legacy constructor options remain accepted. Sorting, truncation, and block
-    deduplication are deliberately disabled because YAML consumers can depend on
-    order, repeated entries, tags, and the complete scalar text.
+    Order, repeated entries, tags, and complete scalar text remain intact.
     """
-
-    def __init__(
-        self,
-        sort_keys: bool = True,
-        max_string_chars: int = 60,
-        min_blocks_for_dedup: int = 3,
-    ) -> None:
-        self.sort_keys = sort_keys
-        self.max_string_chars = max_string_chars
-        self.min_blocks_for_dedup = min_blocks_for_dedup
 
     @staticmethod
     def _signature(tokens: list) -> list:

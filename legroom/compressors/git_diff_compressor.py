@@ -59,18 +59,9 @@ def expand_diff(content: str, *, max_output_chars: int = _MAX_OUTPUT_CHARS, max_
 class GitDiffCompressor:
     """Factor exact repeated lines without dropping patch evidence.
 
-    Legacy context-removal and hunk-merging options remain accepted but no longer
-    change patches. Output is either the untouched patch or a tagged JSON codec;
+    Output is either the untouched patch or a tagged JSON codec;
     use expand_diff before feeding a packed result to patch application tools.
     """
-
-    def __init__(
-        self, min_context_lines_between_changes: int = 3,
-        max_hunk_merge_distance: int = 50, max_context_lines: int = 2,
-    ) -> None:
-        self.min_context_lines_between_changes = min_context_lines_between_changes
-        self.max_hunk_merge_distance = max_hunk_merge_distance
-        self.max_context_lines = max_context_lines
 
     def compress(self, content: str, source_hint: str = "git_diff", model: str = "gpt-4o") -> CompressOutput:
         before = count_tokens(content, model)
