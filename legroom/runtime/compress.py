@@ -9,6 +9,7 @@ from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from .config import CompressConfig, CompressResult
 from .pipeline import TransformPipeline
+from .stable_prefix import StablePrefixCache
 
 
 def compress(
@@ -16,7 +17,7 @@ def compress(
     model: str = "gpt-4o",
     config: CompressConfig | None = None,
     compression_store: CompressionStore | None = None,
-    shared_prefix_cache: Any = None,
+    shared_prefix_cache: StablePrefixCache | None = None,
     **kwargs: Any,
 ) -> CompressResult:
     """Compress a list of messages using the default pipeline.
@@ -33,15 +34,12 @@ def compress(
     Returns:
         CompressResult with compressed messages and stats.
     """
-    cfg = replace(config) if config is not None else CompressConfig()
-
     # Per-call overrides must not mutate a reusable caller configuration or
     # silently ignore misspelled options.
-    unknown = sorted(set(kwargs) - set(CompressConfig.__dataclass_fields__))
+    unknown = sorted(kwargs.keys() - CompressConfig.__dataclass_fields__.keys())
     if unknown:
         raise ValueError(f"unknown compression options: {', '.join(unknown)}")
-    for key, value in kwargs.items():
-        setattr(cfg, key, value)
+    cfg = replace(config, **kwargs) if config is not None else CompressConfig(**kwargs)
 
     # ``optimize=False`` is the public passthrough contract: no phase may
     # rewrite caller-owned messages or inject steering/tool instructions.
@@ -82,6 +80,7 @@ def compress(
         backend=cfg.backend,
         strict=cfg.strict,
         stable_prefix_cache_enabled=cfg.stable_prefix_cache_enabled,
+        shared_prefix_cache=shared_prefix_cache,
         stable_prefix_cache_maxsize=cfg.stable_prefix_cache_maxsize,
         llm_summarize_enabled=cfg.llm_summarize_enabled,
         llm_api_base=cfg.llm_api_base,
@@ -94,9 +93,5 @@ def compress(
         calibration_decay_factor=cfg.calibration_decay_factor,
         calibration_output_path=cfg.calibration_output_path,
     )
-
-    # Inject shared prefix cache if provided (for proxy reuse across requests)
-    if shared_prefix_cache is not None:
-        pipeline._stable_prefix_cache = shared_prefix_cache
 
     return pipeline.apply(messages, model=model, config=cfg)

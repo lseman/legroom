@@ -397,10 +397,6 @@ class TextCompressor:
             tokens = count_tokens(content, model)
             return CompressOutput(content, tokens, tokens, "text_compressor")
 
-        # Score and rank sentences
-        scored = _score_sentences(sentences)
-        scored.sort(key=lambda x: x[0], reverse=True)
-
         # How many to keep
         k = max(self.min_sentences, int(n * self.keep_ratio))
         if self.max_sentences is not None:
@@ -416,14 +412,19 @@ class TextCompressor:
         relevant = _protected_sentence_indices(
             sentences, query_terms or set(), protected_sentences=protected_sentences,
         )
-        if self.selection_strategy == "mmr":
-            keep_indices = _select_mmr(sentences, scored, relevant, k)
-        else:
-            keep_indices = set(relevant)
-            for _, idx in scored:
-                if len(keep_indices) >= k:
-                    break
-                keep_indices.add(idx)
+        # When protected evidence fills the budget, ranking cannot change
+        # the selection. Both strategies retain every protected sentence.
+        keep_indices = set(relevant)
+        if len(keep_indices) < k:
+            scored = _score_sentences(sentences)
+            scored.sort(key=lambda x: x[0], reverse=True)
+            if self.selection_strategy == "mmr":
+                keep_indices = _select_mmr(sentences, scored, relevant, k)
+            else:
+                for _, idx in scored:
+                    if len(keep_indices) >= k:
+                        break
+                    keep_indices.add(idx)
 
         if len(keep_indices) == n:
             tokens = count_tokens(content, model)

@@ -28,8 +28,17 @@ class CompressionView:
     offset: int = 0
     indices: tuple[int, ...] | None = None
     adapted: AdaptedConversation | None = None
+    tool_blocks: tuple[tuple[int, int], ...] = ()
 
     def apply(self, body: dict[str, Any], compressed: list[dict[str, Any]], *, allow_system_prefix: bool = False) -> bool:
+        if self.tool_blocks:
+            changed = False
+            for (index, block_index), message in zip(self.tool_blocks, compressed, strict=True):
+                block = body[self.field][index]["content"][block_index]
+                if block["content"] != message["content"]:
+                    block["content"] = message["content"]
+                    changed = True
+            return changed
         if self.adapted is not None:
             return self.adapted.apply(body, Conversation.from_mappings(compressed), allow_system_prefix=allow_system_prefix)
         original = body[self.field]
@@ -55,6 +64,29 @@ def compression_view(
     mode: ProxyMode,
 ) -> CompressionView | None:
     """Return a lossless view only for request shapes Legroom understands."""
+    if path == "/v1/messages":
+        # Only expose successful tool results. Thinking signatures, inputs,
+        # instructions and cache markers stay in the native document.
+        native = body.get("messages")
+        if not isinstance(native, list) or not all(isinstance(item, dict) for item in native):
+            return None
+        locations = []
+        tools = []
+        for index, message in enumerate(native):
+            if mode == "cache" and index != len(native) - 1:
+                continue
+            blocks = message.get("content")
+            if message.get("role") != "user" or not isinstance(blocks, list):
+                continue
+            for pos, block in enumerate(blocks):
+                if (isinstance(block, dict) and block.get("type") == "tool_result"
+                        and not block.get("is_error") and isinstance(block.get("tool_use_id"), str)
+                        and isinstance(block.get("content"), (str, list))):
+                    locations.append((index, pos))
+                    tools.append({"role": "tool", "tool_call_id": block["tool_use_id"],
+                                  "content": block["content"]})
+        return CompressionView("anthropic", str(body.get("model", "claude")), tools,
+                               "messages", tool_blocks=tuple(locations))
     adapter = adapter_for_path(path)
     if adapter is None:
         return None
@@ -86,6 +118,8 @@ def estimate_request_tokens(body: dict[str, Any], view: CompressionView) -> int:
     Opaque Responses items and request-level fields (including tools/instructions)
     use their serialized JSON cost rather than disappearing from the budget.
     """
+    if view.protocol == "anthropic":
+        return count_tokens(json.dumps(body, ensure_ascii=False, separators=(",", ":")), view.model)
     items = body.get(view.field, [])
     if view.protocol == "openai_chat":
         messages = items

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -29,6 +30,7 @@ from legroom.analysis.task_replay import SubprocessTaskRunner, TaskRunnerEvaluat
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headroom", action="store_true", help="Compare with installed headroom-ai offline")
     parser.add_argument("--model", default="gpt-4o")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--suite", type=Path, default=PROJECT_ROOT / "benchmarks" / "suite-v1.json")
@@ -76,6 +78,19 @@ def main() -> int:
             )
         )
     suite = EvaluationSuite.load(args.suite, evaluator=evaluator)
+    if args.headroom:
+        from legroom.analysis.headroom_benchmark import HeadroomBaseline
+
+        if args.budget_fractions is not None or "headroom" in suite.strategies:
+            parser.error("--headroom requires an unbudgeted suite without a headroom strategy")
+        os.environ["HEADROOM_OFFLINE"] = "1"
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        try:
+            suite.strategies["headroom"] = HeadroomBaseline()
+        except ImportError as exc:
+            parser.error(f"Install headroom-ai to use --headroom ({exc})")
+        if strategy_names is None:
+            strategy_names = ("legroom", "headroom")
     external_compressors = {}
     reserved = set(suite.strategies) | {"identity", "legroom_budget", "recent_budget", "head_tail_budget"}
     for definition in args.external_compressor_command:

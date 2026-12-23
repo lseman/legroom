@@ -180,3 +180,22 @@ def test_json_looking_literal_text_remains_valid_conversation_content(monkeypatc
     compress_stdin()
     result = json.loads(capsys.readouterr().out)
     assert result['messages'] == [{'role': 'user', 'content': literal}]
+
+
+def test_proxy_cli_maps_cache_and_compression_options(monkeypatch, tmp_path):
+    from legroom.integration import cli
+
+    options = {}
+    monkeypatch.setattr(cli, "run_proxy", lambda **kwargs: options.update(kwargs))
+    path = tmp_path / "savings.db"
+    monkeypatch.setattr(sys, "argv", [
+        "legroom", "proxy", "--no-compress", "--provider-cache", "explicit",
+        "--prompt-cache-key", "project", "--prompt-cache-ttl", "24h",
+        "--savings-db", str(path),
+    ])
+    main()
+    assert options["compress_context"] is False
+    assert options["provider_cache_mode"] == "explicit"
+    assert options["provider_cache_key"] == "project"
+    assert options["provider_cache_ttl"] == "24h"
+    assert options["savings_db"] == path

@@ -11,8 +11,8 @@ from typing import Any, Literal
 
 from ..analysis.tokenizer import count_tokens_messages
 
-Messages = list[dict[str, Any]]
-PhaseStatus = Literal["applied", "skipped", "rejected", "failed"]
+type Messages = list[dict[str, Any]]
+type PhaseStatus = Literal["applied", "skipped", "rejected", "failed"]
 
 
 @dataclass(frozen=True)
@@ -74,14 +74,20 @@ def _validate_message_shape(messages: Messages) -> None:
 
 def _same_value(left: Any, right: Any) -> bool:
     """Preserve nested provider value types, including bool versus integer."""
+    if left is right and type(left) is str:
+        return True
     if type(left) is not type(right):
         return False
     if isinstance(left, float) and left == 0 and right == 0:
         return copysign(1.0, left) == copysign(1.0, right)
     if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_same_value(value, right[key]) for key, value in left.items())
+        if left.keys() != right.keys():
+            return False
+        return all(_same_value(value, right[key]) for key, value in left.items())
     if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right, strict=True))
+        if len(left) != len(right):
+            return False
+        return all(_same_value(a, b) for a, b in zip(left, right, strict=True))
     return bool(left == right)
 
 
@@ -143,44 +149,64 @@ class PhaseRunner:
     def __init__(self, *, strict: bool = False) -> None:
         self.strict = strict
 
-    def run(
-        self, phase: CallablePhase, messages: Messages, context: PhaseContext
+    def run(self, phase: CallablePhase, messages: Messages, context: PhaseContext) -> PhaseOutcome:
+        return self._run_counted(
+            phase, messages, context, count_tokens_messages(messages, context.model)
+        )
+
+    def _run_counted(
+        self,
+        phase: CallablePhase,
+        messages: Messages,
+        context: PhaseContext,
+        tokens_before: int,
+        *,
+        applicable: Callable[[Messages], bool] | None = None,
     ) -> PhaseOutcome:
+        """Run with the validated count from the preceding pipeline phase."""
         started = time.perf_counter()
-        tokens_before = count_tokens_messages(messages, context.model)
+        # Keep the original as the rollback baseline until validation succeeds.
+        output = messages
+        tokens_after = tokens_before
+        status: PhaseStatus = "skipped"
+        error = None
+        warnings: tuple[str, ...] = ()
+        metadata: dict[str, Any] = {}
         try:
-            # Transforms receive an isolated input; the original remains the
-            # baseline for validation and rollback, including nested payloads.
-            proposed = phase.transform(deepcopy(messages))
-            proposal = proposed if isinstance(proposed, PhaseProposal) else PhaseProposal(proposed)
-            output = proposal.messages
-            _validate_message_shape(output)
-            tokens_after = count_tokens_messages(output, context.model)
-            error = None
-            if phase.preserve_message_count and len(output) != len(messages):
-                error = "message count changed"
-            elif not phase.allow_inflation and tokens_after > tokens_before:
-                error = "token count increased"
-            else:
-                error = (_protected_message_error(messages, output, context)
-                         or _protected_tool_error(messages, output, context))
-            if error is not None:
-                output = messages
-                tokens_after = tokens_before
-                status: PhaseStatus = "rejected"
-            else:
-                status = "skipped" if _same_value(output, messages) else "applied"
-            warnings = proposal.warnings
-            metadata = proposal.metadata
+            if applicable is None or applicable(messages):
+                proposed = phase.transform(deepcopy(messages))
+                proposal = (
+                    proposed if isinstance(proposed, PhaseProposal) else PhaseProposal(proposed)
+                )
+                candidate = proposal.messages
+                _validate_message_shape(candidate)
+                # JSON keys are sorted by the estimator. Equality must still
+                # distinguish signed zero and nested bool/int changes.
+                unchanged = _same_value(candidate, messages)
+                count = (
+                    tokens_before if unchanged else count_tokens_messages(candidate, context.model)
+                )
+                if phase.preserve_message_count and len(candidate) != len(messages):
+                    error = "message count changed"
+                elif not phase.allow_inflation and count > tokens_before:
+                    error = "token count increased"
+                else:
+                    error = _protected_message_error(
+                        messages, candidate, context
+                    ) or _protected_tool_error(messages, candidate, context)
+                if error:
+                    status = "rejected"
+                else:
+                    output, tokens_after = candidate, count
+                    status = "skipped" if unchanged else "applied"
+                warnings = proposal.warnings
+                metadata = proposal.metadata
         except Exception as exc:
             if self.strict:
                 raise
-            output = messages
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
             warnings = (f"{phase.name} failed: {error}",)
-            metadata = {}
-            tokens_after = tokens_before
         report = PhaseReport(
             name=phase.name,
             status=status,

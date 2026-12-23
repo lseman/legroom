@@ -99,6 +99,16 @@ class ToolSchemaCompressor:
         """
         self.min_schema_tokens = min_schema_tokens
 
+    @staticmethod
+    def has_candidates(messages: list[dict[str, Any]]) -> bool:
+        """Both supported schema patterns require an array and a literal key."""
+        for message in messages:
+            text = message.get("content")
+            if (isinstance(text, str) and len(text) >= 100 and "[" in text
+                    and ('"tools"' in text or '"name"' in text)):
+                return True
+        return False
+
     def compress_messages(
         self,
         messages: list[dict[str, Any]],

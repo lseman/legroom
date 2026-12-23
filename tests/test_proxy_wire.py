@@ -1401,3 +1401,42 @@ async def test_llama_proxy_preserves_literal_source_coordinates(path, field):
     assert response.status_code == 200
     assistant = next(message for message in captured[0][field] if message.get('role') == 'assistant')
     assert assistant['content'] == source
+
+
+@pytest.mark.parametrize("stream,status,shadow", [(True, 200, False), (False, 200, False),
+                                                 (False, 400, False), (False, 200, True)])
+async def test_anthropic_wire_and_persistent_savings(tmp_path, monkeypatch, stream, status, shadow):
+    from legroom.proxy.savings import SavingsLedger
+
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+    path = tmp_path / "stats.db"
+    proxy = LegroomProxy(target_url="https://example.test", forward_client_auth=True,
+                         shadow_mode=shadow, savings_db=path)
+    text = json.dumps([{"id": i, "description": "repeated content " * 10} for i in range(60)])
+    body = {"model": "claude", "system": "unchanged", "stream": stream, "messages": [
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call",
+                                      "content": [{"type": "text", "text": text}]}]}]}
+
+    async def upstream(request):
+        assert request.url.path == "/v1/messages"
+        assert request.headers["x-api-key"] == "client"
+        assert "authorization" not in request.headers
+        sent = json.loads(await request.aread())
+        assert sent["system"] == "unchanged"
+        output = sent["messages"][0]["content"][0]["content"][0]["text"]
+        assert output == text if shadow else len(output) < len(text)
+        return httpx.Response(status, stream=_BytesStream(b'{"ok":true}'))
+
+    request = _request(json.dumps(body).encode(), path="/v1/messages")
+    request.scope["headers"].append((b"x-api-key", b"client"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        proxy.app.state.http_client = client
+        response = await proxy._handle_request(request)
+        assert response.status_code == status
+        if stream:
+            assert [chunk async for chunk in response.body_iterator]
+    totals = SavingsLedger(path).report()["totals"]
+    assert totals["requests"] == int(status == 200 and not shadow)
+    if totals["requests"]:
+        assert totals["tokens_saved"] > 0
+    assert b"repeated content" not in path.read_bytes()

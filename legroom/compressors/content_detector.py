@@ -63,7 +63,7 @@ class ContentDetector:
         # Explicit document headings outrank incidental log/search/CSV syntax
         # in their prose and fenced examples. Python modules may use root-level
         # comments that look like headings, so verify that ambiguity first.
-        if self.MARKDOWN_HEADINGS.search(stripped):
+        if "#" in stripped and self.MARKDOWN_HEADINGS.search(stripped):
             if re.search(r"^\s*(?:async\s+def\s|def\s|class\s|import\s|from\s)", stripped, re.MULTILINE):
                 try:
                     ast.parse(stripped)
@@ -74,36 +74,36 @@ class ContentDetector:
             return "markdown"
 
         # Check for log format
-        if self.LOG_PATTERN.search(stripped):
+        if ":" in stripped and self.LOG_PATTERN.search(stripped):
             return "log"
 
         # Check for search/grep format (path:line:content)
-        if self.SEARCH_PATTERN.search(stripped):
+        if ":" in stripped and self.SEARCH_PATTERN.search(stripped):
             return "search"
 
         # Check for git diff
-        if self._is_git_diff(stripped):
+        if ("@@ -" in stripped or "--- " in stripped or "+++ " in stripped) and self._is_git_diff(stripped):
             return "git_diff"
 
         # Check for YAML
-        if self._is_yaml(stripped):
+        if (":" in stripped or "-" in stripped) and self._is_yaml(stripped):
             return "yaml"
 
         # Check for CSV/tabular
-        if self._is_csv(stripped):
+        if "\n" in stripped and self._is_csv(stripped):
             return "csv"
 
         # Check for HTML
-        if self._is_html(stripped):
+        if "<" in stripped and self._is_html(stripped):
             return "html"
 
-        # Check for markdown
-        if self._is_markdown(stripped):
+        # Headings were handled above. Without a fence the two remaining
+        # one-point signals cannot reach the Markdown threshold of three.
+        if "```" in stripped and self._is_markdown(stripped):
             return "markdown"
 
         # Check for code
-        keywords_found = sum(1 for kw in self.CODE_KEYWORDS if kw in stripped)
-        if keywords_found >= 1 or "```" in stripped:
+        if "```" in stripped or any(kw in stripped for kw in self.CODE_KEYWORDS):
             return "code"
 
         return "text"

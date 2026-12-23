@@ -2,6 +2,7 @@
 
 from ._version import __version__
 from .analysis.agent_evaluation import AgentEvaluationReport, AgentTrial, evaluate_agent_tasks
+from .analysis.cache_audit import CacheAudit, CacheFinding, audit_cache
 from .analysis.calibration import CalibrationStats, CompressionCalibration, CompressionOutcome
 
 # Analysis utilities
@@ -81,6 +82,8 @@ __all__ = [
     "AgentTrial",
     "CCRToolInjector",
     "CSVCompressor",
+    "CacheAudit",
+    "CacheFinding",
     "CalibrationStats",
     "CodeCompressor",
     "CompressConfig",
@@ -129,6 +132,7 @@ __all__ = [
     "TransformPipeline",
     "WhitespaceCanonicalizer",
     "__version__",
+    "audit_cache",
     "classify_reads",
     "compact_lossless",
     "compress",

@@ -6,12 +6,16 @@ import argparse
 import json
 import math
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from ..analysis.cache_audit import audit_cache
+from ..proxy.savings import SavingsLedger, default_database
 from .provider_cache import Backend, CacheMode, CachePricing
 
 
@@ -36,6 +40,14 @@ def _load_conversation_json(content: str) -> Any:
 
     return json.loads(content, object_pairs_hook=unique_object,
                       parse_constant=reject_constant, parse_float=finite_float)
+
+
+def _read_conversation(filename: str) -> list[dict[str, Any]]:
+    raw = sys.stdin.read() if filename == "-" else Path(filename).read_text(encoding="utf-8")
+    messages = _load_conversation_json(raw)
+    if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+        raise ValueError("Input must be a JSON array of message objects")
+    return messages
 
 
 def _atomic_write_output(filename: str, data: bytes) -> None:
@@ -83,14 +95,9 @@ def compress_stdin(
     from ..runtime.config import CompressConfig, CompressResult
 
     try:
-        input_text = sys.stdin.read() if input_file == "-" else Path(input_file).read_text(encoding="utf-8")
-        messages = _load_conversation_json(input_text)
+        messages = _read_conversation(input_file)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         print(f"Error: Invalid input: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
-        print("Error: Input must be a JSON array of message objects", file=sys.stderr)
         sys.exit(1)
 
     config = CompressConfig(
@@ -248,6 +255,7 @@ def run_proxy(
     budget_policy: str = "forward",
     max_compression_concurrency: int = 8,
     compression_timeout: float = 60.0,
+    savings_db: Path | None = None,
 ) -> None:
     """Start the FastAPI proxy server with dashboard."""
     import uvicorn
@@ -269,6 +277,7 @@ def run_proxy(
         budget_policy=budget_policy,
         max_compression_concurrency=max_compression_concurrency,
         compression_timeout=compression_timeout,
+        savings_db=savings_db,
         cache_pricing=CachePricing(
             uncached_input=uncached_input_price,
             cache_write=cache_write_price,
@@ -291,18 +300,37 @@ def run_proxy(
     )
 
 
-def main() -> None:
-    """Main CLI entry point."""
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Legroom — Context compression proxy",
         prog="legroom",
     )
     subparsers = parser.add_subparsers(dest="command", required=True, help="Available commands")
 
+    mcp_parser = subparsers.add_parser("mcp", help="Serve local compression tools over MCP stdio")
+    mcp_parser.add_argument("action", choices=["serve"], nargs="?", default="serve")
+
+    wrap_parser = subparsers.add_parser("wrap", help="Launch one agent with a temporary loopback proxy")
+    wrap_parser.add_argument("--target", help="Upstream HTTP(S) base URL")
+    wrap_parser.add_argument("--savings-db", type=Path, default=default_database())
+    wrap_parser.add_argument("--no-savings", action="store_true")
+    wrap_parser.add_argument("--uncached-input-price", type=float, default=0.0, help="USD per million tokens")
+    wrap_parser.add_argument("agent", choices=["claude", "codex"])
+    wrap_parser.add_argument("args", nargs=argparse.REMAINDER)
+
+    savings_parser = subparsers.add_parser("savings", help="Show persisted daily compression estimates")
+    savings_parser.add_argument("--savings-db", type=Path, default=default_database())
+    savings_parser.add_argument("--json", action="store_true")
+
+    audit_parser = subparsers.add_parser("audit-cache", help="Locate potential prompt cache breaks")
+    audit_parser.add_argument("input", nargs="?", default="-", help="Message array (default: stdin)")
+    audit_parser.add_argument("--previous", help="Earlier message array file for prefix comparison")
+
     # Compress command
     compress_parser = subparsers.add_parser("compress", help="Compress messages from stdin")
-    compress_parser.add_argument("input", nargs="?", default="-", help="Input file (default: stdin)")
-    compress_parser.add_argument("-o", "--output", default="-", help="Output file (default: stdout)")
+    compress_parser.set_defaults(handler=compress_stdin)
+    compress_parser.add_argument("input_file", metavar="input", nargs="?", default="-", help="Input file (default: stdin)")
+    compress_parser.add_argument("-o", "--output", dest="output_file", metavar="OUTPUT", default="-", help="Output file (default: stdout)")
     compress_parser.add_argument("--model", default="gpt-4o", help="Model for token counting")
     compress_parser.add_argument("--protect-recent", type=int, default=0, help="Number of recent messages to protect")
     compress_parser.add_argument("--no-optimize", action="store_true", help="Disable compression")
@@ -322,8 +350,9 @@ def main() -> None:
     )
 
     expand_parser = subparsers.add_parser("expand", help="Expand reversible diff/table/record payloads")
-    expand_parser.add_argument("input", nargs="?", default="-", help="Payload or compression-result file (default: stdin)")
-    expand_parser.add_argument("-o", "--output", default="-", help="Output file (default: stdout)")
+    expand_parser.set_defaults(handler=expand_stdin)
+    expand_parser.add_argument("input_file", metavar="input", nargs="?", default="-", help="Payload or compression-result file (default: stdin)")
+    expand_parser.add_argument("-o", "--output", dest="output_file", metavar="OUTPUT", default="-", help="Output file (default: stdout)")
     expand_parser.add_argument("--format", choices=("auto", "diff", "table", "records"), default="auto")
     expand_parser.add_argument("--message-index", type=int, default=None, help="Select string content from a message array or compression result")
     expand_parser.add_argument("--block-index", type=int, default=None, help="Select a native text block within --message-index")
@@ -334,11 +363,13 @@ def main() -> None:
 
     # Proxy command
     proxy_parser = subparsers.add_parser("proxy", help="Start the FastAPI proxy server with dashboard")
+    proxy_parser.set_defaults(handler=run_proxy)
+    proxy_parser.add_argument("--savings-db", type=Path, help="Persist daily estimates to SQLite")
     proxy_parser.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
     proxy_parser.add_argument("--port", type=int, default=8888, help="Port to bind (default: 8888)")
     proxy_parser.add_argument("--target", default=None, help="Target LLM API URL (default: http://127.0.0.1:8080/v1/chat/completions or env LEGROOM_TARGET_URL)")
     proxy_parser.add_argument("--api-key", default=None, help="API key for target service (or use OPENAI_API_KEY env var)")
-    proxy_parser.add_argument("--no-compress", action="store_true", help="Disable context compression")
+    proxy_parser.add_argument("--no-compress", dest="compress_context", action="store_false", help="Disable context compression")
     proxy_parser.add_argument(
         "--mode", choices=("token", "cache"), default="token",
         help="Compression mode: token rewrites history; cache freezes prior items",
@@ -361,19 +392,18 @@ def main() -> None:
             "provider-cache controls switch to id_slot/cache_prompt, KV-cache "
             "prefix-pointer rewriting is disabled (it would break the byte-"
             "identical prefix match llama.cpp's real KV cache needs), and "
-            "cache alignment (stripping volatile UUIDs/timestamps) turns on "
-            "by default to keep prompt prefixes stable across turns."
+            "literal UUIDs and timestamps are preserved."
         ),
     )
     proxy_parser.add_argument(
-        "--provider-cache",
+        "--provider-cache", dest="provider_cache_mode",
         choices=("off", "implicit", "explicit"),
         default="off",
         help="Add provider prompt-cache controls without overriding caller fields",
     )
-    proxy_parser.add_argument("--prompt-cache-key", default=None)
+    proxy_parser.add_argument("--prompt-cache-key", dest="provider_cache_key", metavar="PROMPT_CACHE_KEY", default=None)
     proxy_parser.add_argument(
-        "--prompt-cache-ttl",
+        "--prompt-cache-ttl", dest="provider_cache_ttl",
         choices=("24h",),
         default=None,
         help="OpenAI extended prompt-cache retention (openai backend only)",
@@ -389,7 +419,7 @@ def main() -> None:
         help="Target full-request token estimate, including frozen history and schemas",
     )
     proxy_parser.add_argument(
-        "--max-iterations", type=int, default=3,
+        "--max-iterations", dest="budget_max_iterations", metavar="MAX_ITERATIONS", type=int, default=3,
         help="Maximum budget compression attempts (default: 3)",
     )
 
@@ -399,7 +429,7 @@ def main() -> None:
     )
 
     proxy_parser.add_argument(
-        "--compression-concurrency", type=int, default=8,
+        "--compression-concurrency", dest="max_compression_concurrency", metavar="COMPRESSION_CONCURRENCY", type=int, default=8,
         help="Maximum outstanding compression workers (default: 8)",
     )
     proxy_parser.add_argument(
@@ -407,50 +437,63 @@ def main() -> None:
         help="Compression queue plus execution deadline in seconds (default: 60)",
     )
 
+    return parser
+
+
+def main() -> None:
+    parser = _build_parser()
     args = parser.parse_args()
 
-    if args.command == "expand":
-        expand_stdin(
-            input_file=args.input, output_file=args.output, format=args.format,
-            message_index=args.message_index, block_index=args.block_index, max_output_chars=args.max_output_chars,
-            max_rows=args.max_rows, max_segments=args.max_segments, max_records=args.max_records,
-        )
+    if args.command == "mcp":
+        try:
+            from .mcp_server import create_server
+        except ImportError:
+            parser.error("Install legroom[mcp] to run the MCP server")
+        create_server().run(transport="stdio")
         return
 
-    if args.command == "proxy":
-        run_proxy(
-            host=args.host,
-            port=args.port,
-            target=args.target,
-            api_key=args.api_key,
-            compress_context=not args.no_compress,
-            mode=args.mode,
-            provider_cache_mode=args.provider_cache,
-            provider_cache_key=args.prompt_cache_key,
-            provider_cache_ttl=args.prompt_cache_ttl,
-            backend=args.backend,
-            shadow_mode=args.shadow_mode,
-            uncached_input_price=args.uncached_input_price,
-            cache_write_price=args.cache_write_price,
-            cache_read_price=args.cache_read_price,
-            target_budget=args.target_budget,
-            budget_max_iterations=args.max_iterations,
-            budget_policy=args.budget_policy,
-            max_compression_concurrency=args.compression_concurrency,
-            compression_timeout=args.compression_timeout,
-        )
-    else:
-        compress_stdin(
-            input_file=args.input,
-            model=args.model,
-            output_file=args.output,
-            protect_recent=args.protect_recent,
-            no_optimize=args.no_optimize,
-            no_ccr=args.no_ccr,
-            target_budget=args.target_budget,
-            min_budget=args.min_budget,
-            max_iterations=args.max_iterations,
-        )
+    if args.command == "wrap":
+        from .wrap import launch
+
+        try:
+            status = launch(args.agent, args.args, target=args.target,
+                            savings_db=None if args.no_savings else args.savings_db,
+                            price=args.uncached_input_price)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            parser.error(str(exc))
+        sys.exit(status if status >= 0 else 128 - status)
+
+    if args.command == "savings":
+        try:
+            report = SavingsLedger(args.savings_db).report()
+        except (OSError, sqlite3.Error) as exc:
+            parser.error(f"Cannot read savings database: {exc}")
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for row in [*report["daily_utc"], report["totals"]]:
+                cost = row["estimated_usd"]
+                amount = "unpriced" if cost is None else f"${cost:.6f} estimated"
+                print(f"{row.get('day', 'Total')}  {row['requests']} requests  "
+                      f"{row['tokens_saved']:,} tokens saved  {amount} "
+                      f"({row['priced_requests']} priced)")
+        return
+
+    if args.command == "audit-cache":
+        try:
+            current = _read_conversation(args.input)
+            previous = _read_conversation(args.previous) if args.previous is not None else None
+            audit = audit_cache(current, previous=previous)
+        except (OSError, UnicodeError, ValueError, RecursionError):
+            parser.error("audit-cache requires readable JSON arrays of message objects")
+        print(json.dumps(asdict(audit), indent=2))
+        return
+
+    # argparse destinations match each handler's keyword arguments.
+    options = vars(args)
+    handler = options.pop("handler")
+    options.pop("command")
+    handler(**options)
 
 
 if __name__ == "__main__":

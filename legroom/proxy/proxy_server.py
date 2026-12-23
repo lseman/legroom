@@ -8,10 +8,12 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -47,6 +49,7 @@ from .headers import filter_request_headers, filter_response_headers
 from .observability import ProxyMetrics
 from .protocols import ProxyMode, compression_view, estimate_request_tokens, normalize_mode
 from .proxy_state import ProxyState
+from .savings import SavingsLedger
 
 _CCR_RETRIEVE_MAX_HOPS = 4
 
@@ -195,6 +198,8 @@ class LegroomProxy:
         target_budget: int | None = None,
         budget_max_iterations: int = 3,
         budget_policy: str = "forward",
+        savings_db: Path | None = None,
+        forward_client_auth: bool = False,
     ) -> None:
         if target_budget is not None and (isinstance(target_budget, bool) or not isinstance(target_budget, int) or target_budget <= 0):
             raise ValueError("target_budget must be a positive integer")
@@ -210,7 +215,9 @@ class LegroomProxy:
         self.target_budget = target_budget
         self.budget_max_iterations = budget_max_iterations
         # Resolve API key from parameter or environment variable
-        self.api_key = _resolve_api_key(api_key)
+        self.api_key = None if forward_client_auth else _resolve_api_key(api_key)
+        self._anthropic_key = None if forward_client_auth else api_key or os.getenv("ANTHROPIC_API_KEY")
+        self._savings = SavingsLedger(savings_db) if savings_db else None
 
         # Use default target if not specified
         if target_url is None:
@@ -381,7 +388,7 @@ class LegroomProxy:
     async def _handle_request(self, request: Request) -> Response:
         """Compress recognized protocols and transparently forward everything else."""
         route = request.url.path if request.url.path in {
-            "/v1/chat/completions", "/v1/responses"
+            "/v1/chat/completions", "/v1/responses", "/v1/messages"
         } else "passthrough"
         started = self._metrics.begin()
 
@@ -447,7 +454,7 @@ class LegroomProxy:
             view = None
             body_mutated = False
 
-            if path in {"/v1/chat/completions", "/v1/responses"}:
+            if request.method == "POST" and path in {"/v1/chat/completions", "/v1/responses", "/v1/messages"}:
                 body = _parse_request_json(original_body)
                 if not isinstance(body, dict):
                     return JSONResponse(
@@ -455,6 +462,10 @@ class LegroomProxy:
                         status_code=400,
                     )
                 view = compression_view(path, body, self.mode)
+
+            before = None
+            if self._savings and view and body and self.compress_context and not self.shadow_mode:
+                before = await asyncio.to_thread(estimate_request_tokens, body, view)
 
             if self.compress_context and view is not None and view.messages:
                 assert body is not None
@@ -658,7 +669,10 @@ class LegroomProxy:
                     raise _BudgetExceeded(request.state.budget_status, self.target_budget)
 
             headers = filter_request_headers(request.headers.raw)
-            if self.api_key:
+            if path == "/v1/messages" or path.startswith("/v1/messages/"):
+                if self._anthropic_key and not any(k.lower() in (b"x-api-key", b"authorization") for k, _ in headers):
+                    headers.append((b"x-api-key", self._anthropic_key.encode("latin-1")))
+            elif self.api_key:
                 headers = [(key, value) for key, value in headers if key.lower() != b"authorization"]
                 headers.append((b"authorization", f"Bearer {self.api_key}".encode("latin-1")))
             outbound = select_outbound_body(
@@ -669,6 +683,19 @@ class LegroomProxy:
             upstream_request = client.build_request(
                 request.method, target, content=outbound.content, headers=headers
             )
+            after = before
+            if before is not None and body_mutated and body and view:
+                after = await asyncio.to_thread(estimate_request_tokens, body, view)
+
+            async def record_savings() -> None:
+                if (self._savings is not None and before is not None and after is not None
+                        and upstream.is_success):
+                    try:
+                        await asyncio.to_thread(self._savings.record, before, after,
+                                                self._cache_pricing.uncached_input)
+                    except sqlite3.Error:
+                        logger.warning("Could not persist compression totals")
+
             upstream = await client.send(upstream_request, stream=True)
             is_stream = bool(body and body.get("stream"))
 
@@ -691,6 +718,7 @@ class LegroomProxy:
                         async for chunk in upstream.aiter_raw():
                             usage_parser.feed(chunk)
                             yield chunk
+                        await record_savings()
                     finally:
                         await cleanup()
 
@@ -727,6 +755,7 @@ class LegroomProxy:
             if isinstance(final_document, dict):
                 self._record_provider_usage(parse_cache_usage(final_document))
 
+            await record_savings()
             standard_response = Response(content=raw_body, status_code=upstream.status_code)
             return _with_raw_headers(
                 standard_response, filter_response_headers(upstream.headers.raw, streaming=False)
@@ -771,7 +800,7 @@ class LegroomProxy:
     def _target_for(self, request: Request) -> str:
         """Resolve a request path against a base URL or legacy full route URL."""
         target = urlsplit(self.target_url)
-        known = {"/v1/chat/completions", "/v1/responses"}
+        known = {"/v1/chat/completions", "/v1/responses", "/v1/messages"}
         if request.url.path == target.path:
             path = target.path
         elif target.path in known:
