@@ -801,7 +801,7 @@ class LegroomProxy:
         """Resolve a request path against a base URL or legacy full route URL."""
         target = urlsplit(self.target_url)
         known = {"/v1/chat/completions", "/v1/responses", "/v1/messages"}
-        if request.url.path == target.path:
+        if (request.url.path == "/v1/responses" and target.path.endswith("/responses")) or request.url.path == target.path:
             path = target.path
         elif target.path in known:
             path = request.url.path

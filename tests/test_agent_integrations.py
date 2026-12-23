@@ -123,3 +123,27 @@ def test_headroom_baseline(monkeypatch):
     baseline = headroom_benchmark.HeadroomBaseline()
     assert baseline([], "test-model") == [{"content": "test-model"}]
     assert baseline.benchmark_configuration["version"] == "test"
+
+
+def test_wrap_codex_subscription(monkeypatch):
+    from starlette.requests import Request
+
+    from legroom.proxy.proxy_server import LegroomProxy
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    def run(command, env, check):
+        provider = command[4]
+        assert 'requires_openai_auth=true' in provider
+        assert 'env_key' not in provider
+        assert 'supports_websockets=false' in provider
+        assert 'OPENAI_API_KEY' not in env
+        assert httpx.get(env['OPENAI_BASE_URL'].removesuffix('/v1') + '/livez', trust_env=False).status_code == 200
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert launch('codex', [], target=None, savings_db=None, price=0) == 0
+    proxy = LegroomProxy(target_url='https://chatgpt.com/backend-api/codex/responses', forward_client_auth=True)
+    request = Request({'type': 'http', 'method': 'POST', 'scheme': 'http', 'server': ('localhost', 80), 'path': '/v1/responses', 'query_string': b'', 'headers': []})
+    assert proxy._target_for(request) == 'https://chatgpt.com/backend-api/codex/responses'

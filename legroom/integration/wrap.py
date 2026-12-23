@@ -20,10 +20,12 @@ def launch(
     agent: str, args: list[str], *, target: str | None, savings_db: Path | None, price: float
 ) -> int:
     env = os.environ.copy()
+    subscription = agent == "codex" and not env.get("OPENAI_API_KEY")
     if agent == "codex":
-        if not env.get("OPENAI_API_KEY"):
-            raise ValueError("Codex wrapping requires OPENAI_API_KEY for the Responses API")
-        upstream = target or env.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+        upstream = target or env.get("OPENAI_BASE_URL") or (
+            "https://chatgpt.com/backend-api/codex/responses"
+            if subscription else "https://api.openai.com/v1"
+        )
         upstream = upstream.rstrip("/").removesuffix("/v1")
     elif agent == "claude":
         upstream = target or env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
@@ -53,6 +55,9 @@ def launch(
         if agent == "claude":
             env["ANTHROPIC_BASE_URL"] = base
         else:
+            auth = (
+                "requires_openai_auth=true" if subscription else 'env_key="OPENAI_API_KEY"'
+            )
             env["OPENAI_BASE_URL"] = base + "/v1"
             command += [
                 "-c",
@@ -60,7 +65,7 @@ def launch(
                 "-c",
                 'model_providers.legroom={name="Legroom",base_url="'
                 + base
-                + '/v1",env_key="OPENAI_API_KEY",wire_api="responses",supports_websockets=false}',
+                + '/v1",' + auth + ',wire_api="responses",supports_websockets=false}',
             ]
         for key in ("NO_PROXY", "no_proxy"):
             env[key] = ",".join(filter(None, (env.get(key), "127.0.0.1")))

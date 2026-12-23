@@ -187,8 +187,9 @@ legroom wrap --uncached-input-price 2.50 codex
 legroom wrap --no-savings codex exec "Review the latest changes"
 ```
 
-Install the agent separately. Codex uses `OPENAI_API_KEY` and an HTTP Responses
-provider for this launch. Claude Code uses its gateway authentication and
+Install the agent separately. Codex uses `OPENAI_API_KEY` when set; otherwise it
+uses your existing ChatGPT login (`codex login`). Subscription requests go to
+the ChatGPT Codex backend through an HTTP Responses provider. Claude Code uses its gateway authentication and
 `ANTHROPIC_BASE_URL`. Each launch starts a proxy on a temporary loopback port,
 forwards the client's authentication, and stops the proxy when the agent exits.
 No agent config files are edited. Put Legroom options before the agent name.

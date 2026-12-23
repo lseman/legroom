@@ -65,7 +65,7 @@ Launch an installed agent through a temporary local proxy.
 
 ```bash
 legroom wrap claude
-legroom wrap codex  # Requires OPENAI_API_KEY
+legroom wrap codex  # Uses Codex login, or OPENAI_API_KEY when set
 ```
 
 The proxy stops when the agent exits. Legroom leaves agent configuration files unchanged.
