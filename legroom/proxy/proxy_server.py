@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from .._json import InvalidJSONValue, strict_loads
 from .._version import __version__
 from ..analysis.budget import BudgetCompressor, BudgetResult
 from ..analysis.tokenizer import count_tokens_messages
@@ -90,26 +91,8 @@ _SURROGATE_CODEPOINT = re.compile(r"[\ud800-\udfff]")
 
 def _parse_request_json(raw: bytes) -> Any:
     """Reject ambiguous objects and non-JSON numbers before choosing evidence."""
-    def object_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise json.JSONDecodeError("duplicate object field", "", 0)
-            result[key] = value
-        return result
-
-    def finite_float(value: str) -> float:
-        number = float(value)
-        if not math.isfinite(number):
-            raise json.JSONDecodeError("non-finite JSON number", "", 0)
-        return number
-
-    def reject_constant(value: str) -> Any:
-        raise json.JSONDecodeError("non-JSON numeric constant", "", 0)
-
     try:
-        document = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=object_fields,
-                              parse_float=finite_float, parse_constant=reject_constant)
+        document = strict_loads(raw.decode("utf-8-sig"))
         pending = [document]
         while pending:
             value = pending.pop()
@@ -124,6 +107,8 @@ def _parse_request_json(raw: bytes) -> Any:
         return document
     except json.JSONDecodeError:
         raise
+    except InvalidJSONValue as exc:
+        raise json.JSONDecodeError("ambiguous field or non-finite number", "", 0) from exc
     except (RecursionError, ValueError) as exc:
         raise json.JSONDecodeError("request JSON exceeds parser limits", "", 0) from exc
 

@@ -136,16 +136,12 @@ class BudgetCompressor:
         self.min_budget = min_budget
         self.max_iterations = max_iterations
 
-    def _resolve_budget(self, model: str, tokens_before: int) -> int:
+    def _resolve_budget(self, model: str) -> int:
         """Resolve the target budget from model context or explicit value."""
         if self.target_budget is not None:
             return max(self.target_budget, self.min_budget)
 
-        context_window = MODEL_CONTEXT_WINDOWS.get(model)
-        if context_window is None:
-            # Unknown model — use a conservative default
-            return max(int(32_000 * DEFAULT_BUDGET_FRACTION), self.min_budget)
-
+        context_window = MODEL_CONTEXT_WINDOWS.get(model, 32_000)
         budget = int(context_window * DEFAULT_BUDGET_FRACTION)
         return max(budget, self.min_budget)
 
@@ -181,7 +177,7 @@ class BudgetCompressor:
                 raise ValueError(f"{name} must be between 0 and 1")
 
         tokens_before = count_tokens_messages(messages, model)
-        budget = self._resolve_budget(model, tokens_before)
+        budget = self._resolve_budget(model)
 
         budget_constraints = _policy_budget_constraints(
             messages, model, budget, risk_policy_enabled=base_config.risk_policy_enabled,

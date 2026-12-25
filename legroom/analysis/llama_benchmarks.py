@@ -170,11 +170,8 @@ class SequentialNormalizationStabilityEvaluator:
         }
 
         # Patterns that should be normalized
-        _LINE_PATTERN = re.compile(r":\d+\s*[:\s]")
-        _INDEX_PATTERN = re.compile(r"\[\d+\]")
         _FILE_LINE_PATTERN = re.compile(r"\w+\.\w+:\d+")
         _FILE_LINE_NORM_PATTERN = re.compile(r"\w+\.\w+:LN")
-        _STEP_PATTERN = re.compile(r"\b(step|iteration)\s+\d+\b", re.IGNORECASE)
 
         for msg in output:
             content = msg.get("content", "")
@@ -211,10 +208,7 @@ class SequentialNormalizationStabilityEvaluator:
             if isinstance(msg.get("content"), str)
         )
 
-        if has_grep_content and not any_normalization:
-            checks.append(False)
-        else:
-            checks.append(True)
+        checks.append(not has_grep_content or any_normalization)
 
         score = 1.0 if all(checks) else (0.7 if has_grep_content and any_normalization else 0.5)
 
@@ -381,7 +375,6 @@ class KvCacheAlignmentEvaluator:
 # ---------------------------------------------------------------------------
 
 _JSON_OPEN_PATTERN = re.compile(r"[\[{]")
-_JSON_CLOSE_PATTERN = re.compile(r"[\]}]")
 
 
 def _count_json_spans(text: str) -> int:

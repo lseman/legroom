@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import math
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .._json import strict_loads
 from .subprocess_io import process_environment, run_bounded_process, validate_process_options
 
 
@@ -53,26 +53,8 @@ class SubprocessCompressor:
         if completed.returncode != 0:
             raise ExternalCompressorError(f'external compressor exited with status {completed.returncode}')
 
-        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            result: dict[str, Any] = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError('duplicate object field')
-                result[key] = value
-            return result
-
-        def finite_float(value: str) -> float:
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError('non-finite number')
-            return number
-
-        def invalid_constant(value: str) -> Any:
-            raise ValueError('non-JSON numeric constant')
-
         try:
-            document = json.loads(completed.stdout, object_pairs_hook=unique_fields,
-                                  parse_float=finite_float, parse_constant=invalid_constant)
+            document = strict_loads(completed.stdout)
             output = document.get('messages') if isinstance(document, dict) else None
             if not isinstance(output, list) or not all(isinstance(message, dict) for message in output):
                 raise ValueError('messages must be an array of objects')

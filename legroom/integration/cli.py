@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sqlite3
 import stat
@@ -14,37 +13,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .._json import strict_loads
 from ..analysis.cache_audit import audit_cache
 from ..proxy.savings import SavingsLedger, default_database
 from .provider_cache import Backend, CacheMode, CachePricing
 
 
-def _load_conversation_json(content: str) -> Any:
-    """Reject ambiguous fields and numbers that cannot survive JSON round trips."""
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate JSON field: {key}")
-            result[key] = value
-        return result
-
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"nonstandard JSON constant: {value}")
-
-    def finite_float(value: str) -> float:
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError("JSON number exceeds finite floating-point range")
-        return number
-
-    return json.loads(content, object_pairs_hook=unique_object,
-                      parse_constant=reject_constant, parse_float=finite_float)
-
-
 def _read_conversation(filename: str) -> list[dict[str, Any]]:
     raw = sys.stdin.read() if filename == "-" else Path(filename).read_text(encoding="utf-8")
-    messages = _load_conversation_json(raw)
+    messages = strict_loads(raw)
     if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
         raise ValueError("Input must be a JSON array of message objects")
     return messages
@@ -177,7 +154,7 @@ def expand_stdin(
         else:
             content = Path(input_file).read_bytes().decode("utf-8")
         if message_index is not None:
-            document = _load_conversation_json(content)
+            document = strict_loads(content)
             messages = document.get("messages") if isinstance(document, dict) else document
             if not isinstance(messages, list) or not 0 <= message_index < len(messages):
                 raise ValueError("message index must select an existing message")

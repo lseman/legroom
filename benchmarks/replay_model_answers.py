@@ -14,10 +14,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from legroom._json import strict_loads  # noqa: E402
 from legroom.analysis.model_replay import (  # noqa: E402
     ModelAnswerRunner,
     ModelReplayConfig,
-    _strict_json,
 )
 from legroom.analysis.task_replay import TaskReplayRequest, TaskRunResult  # noqa: E402
 
@@ -38,7 +38,7 @@ def main() -> None:
         raw = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
         if len(raw) > 64 * 1024 * 1024:
             raise ValueError("replay request exceeds capture limit")
-        document = _strict_json(raw)
+        document = strict_loads(raw)
         if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
                 or document["schema_version"] != 1 or not isinstance(document.get("fixture"), str)
                 or not isinstance(document.get("task"), dict)):

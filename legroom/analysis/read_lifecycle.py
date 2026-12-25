@@ -11,17 +11,11 @@ Real-world data from headroom's audit-reads shows:
 
 This module replaces stale/superseded Read outputs with compact markers
 that include CCR hashes for retrieval.
-
-Read Maturation (not yet implemented): holds fresh Reads out of the cache
-while the file is active, then matures them to markers once the file has
-been quiet for `quiesce_turns`. This gives an additional 10-15% savings
-because the verbatim form never enters the cache.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -29,6 +23,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from .._json import parse_tool_arguments
 from .query_relevance import has_query_evidence
 
 logger = logging.getLogger(__name__)
@@ -161,25 +156,6 @@ def classify_reads(
     return _apply_lifecycle(messages, classifications, config, compression_store)
 
 
-def _parse_file_arguments(raw: Any) -> Any:
-    """Ambiguous JSON cannot establish a file operation's path or range."""
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate tool argument key")
-            result[key] = value
-        return result
-
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"nonstandard JSON constant: {value}")
-
-    try:
-        return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
-    except (ValueError, TypeError, RecursionError):
-        return None
-
-
 def _file_parameters(arguments: Any) -> tuple[str | None, int | None, int | None]:
     """Ignore unsupported paths/ranges rather than inventing full-file coverage."""
     if not isinstance(arguments, dict):
@@ -210,7 +186,7 @@ def _build_tool_metadata(
         if msg.get("type") == "function_call":
             call_id, name = msg.get("call_id"), msg.get("name")
             if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
-                arguments = _parse_file_arguments(msg.get("arguments", "{}"))
+                arguments = parse_tool_arguments(msg.get("arguments", "{}"))
                 metadata[call_id] = (name, *_file_parameters(arguments))
             continue
         if msg.get("role") != "assistant":
@@ -231,7 +207,7 @@ def _build_tool_metadata(
             if not isinstance(tc_id, str) or not tc_id or not isinstance(name, str) or not name:
                 continue
 
-            args = _parse_file_arguments(func.get("arguments", "{}"))
+            args = parse_tool_arguments(func.get("arguments", "{}"))
             file_path, offset, limit = _file_parameters(args)
 
             metadata[tc_id] = (name, file_path, offset, limit)
@@ -372,37 +348,6 @@ def _tool_call_message_indices(
         for identifier in duplicates:
             positions.pop(identifier, None)
     return positions
-
-
-def _find_tool_call_msg_index(messages: list[dict[str, Any]], tool_call_id: str) -> int | None:
-    """Find a call's first message index for standalone callers."""
-    return _tool_call_message_indices(messages).get(tool_call_id)
-
-
-def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
-    """Check if `later` read fully covers the line range of `earlier`.
-
-    A full-file read (no offset/limit) covers everything.
-    A partial read only covers another partial if its range is a superset.
-    """
-    # Full-file read supersedes anything
-    if later.read_offset is None and later.read_limit is None:
-        return True
-
-    # If the earlier was a full-file read, a partial can't cover it
-    if earlier.read_offset is None and earlier.read_limit is None:
-        return False
-
-    # A partial read without a limit has unknown coverage. Provider/tool
-    # defaults are not evidence that it returned an arbitrary 2,000 lines.
-    if later.read_limit is None or earlier.read_limit is None:
-        return False
-    later_start = later.read_offset or 0
-    later_end = later_start + later.read_limit
-    earlier_start = earlier.read_offset or 0
-    earlier_end = earlier_start + earlier.read_limit
-
-    return later_start <= earlier_start and later_end >= earlier_end
 
 
 class _ReadCoverageIndex:

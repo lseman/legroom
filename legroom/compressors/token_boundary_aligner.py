@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import tiktoken
+from ..analysis.tokenizer import get_encoding
 
 
 @dataclass(frozen=True)
@@ -43,17 +43,7 @@ class TokenBoundaryAlignResult:
 class TokenBoundaryAligner:
     """Expose canonical token boundaries without rewriting source text."""
 
-    def __init__(self) -> None:
-        self._encodings: dict[str, tiktoken.Encoding] = {}
-
-    def get_encoding(self, model: str = "gpt-4o") -> tiktoken.Encoding:
-        """Get or create the tiktoken encoding for a model."""
-        if model not in self._encodings:
-            try:
-                self._encodings[model] = tiktoken.encoding_for_model(model)
-            except KeyError:
-                self._encodings[model] = tiktoken.get_encoding("cl100k_base")
-        return self._encodings[model]
+    get_encoding = staticmethod(get_encoding)
 
     def align(
         self,

@@ -20,14 +20,11 @@ from legroom.compressors.content_router import ContentRouter
 
 def test_cross_turn_dedup_identical_blocks():
     """Blocks that are repeated verbatim across turns should be deduplicated."""
-    long_content = "line " + "x" * 100 + "\n" * 3
-    blocks = [
-        DedupBlock(0, long_content),
-        DedupBlock(1, long_content),
-        DedupBlock(2, long_content),
-    ]
-    deduped = dedup_blocks(blocks)
-    assert "see block 0" in deduped[1].content or deduped[1].content == blocks[1].content
+    content = "Repeated status and details. " * 40
+    blocks = [DedupBlock(i, content) for i in range(3)]
+    first, second, third = dedup_blocks(blocks)
+    assert first.content == content
+    assert second.content == third.content == f"[identical to block 0 — {len(content)} chars omitted]"
 
 
 def test_cross_turn_dedup_different_blocks():

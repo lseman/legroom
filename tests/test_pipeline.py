@@ -5,102 +5,10 @@ import json
 from legroom import (
     CompressConfig,
     ContentRouter,
-    DedupBlock,
-    LosslessResult,
     TransformPipeline,
-    compact_lossless,
     compress,
-    dedup_blocks,
-    route_embedded_json,
 )
 from legroom.compressors.content_router import CompressionCache
-
-# ---------------------------------------------------------------------------
-# Compression tests
-# ---------------------------------------------------------------------------
-
-
-def test_compress_basic():
-    """Basic compression should work."""
-    messages = [
-        {"role": "user", "content": "Hello"},
-        {"role": "assistant", "content": "Hi there!"},
-    ]
-    result = compress(messages, model="gpt-4o")
-    assert result.tokens_before > 0
-    assert result.tokens_after >= 0
-    assert result.tokens_saved >= 0
-
-
-def test_compress_long_content():
-    """Long JSON content should be compressed."""
-    long_json = json.dumps([{"id": i} for i in range(100)], indent=2)
-    messages = [
-        {"role": "user", "content": "Start"},
-        {"role": "assistant", "content": long_json},
-    ]
-    result = compress(messages, model="gpt-4o")
-    assert result.tokens_after <= result.tokens_before or result.tokens_saved >= 0
-
-
-def test_pipeline_preserves_protected_recent_messages():
-    """Recent messages should be preserved."""
-    long_json = json.dumps([{"id": i} for i in range(100)], indent=2)
-    messages = [
-        {"role": "user", "content": "Start"},
-        {"role": "assistant", "content": long_json},
-        {"role": "user", "content": "Middle"},
-        {"role": "assistant", "content": long_json},
-        {"role": "user", "content": "Recent 1"},
-        {"role": "assistant", "content": "Recent response"},
-    ]
-    result = compress(messages, model="gpt-4o", config=CompressConfig(protect_recent=2))
-    assert result.messages[-1]["content"] == "Recent response"
-
-
-def test_compress_no_optimize():
-    """With optimize=False, content should pass through unchanged."""
-    messages = [
-        {"role": "user", "content": "Hello"},
-        {"role": "assistant", "content": "World"},
-    ]
-    result = compress(messages, model="gpt-4o", config=CompressConfig(optimize=False))
-    assert result.messages == messages
-
-
-def test_high_level_compress_empty_input():
-    """Empty messages should return empty result."""
-    result = compress([], model="gpt-4o")
-    assert result.messages == []
-
-
-def test_token_counting():
-    """Token counting should work."""
-    from legroom.analysis.tokenizer import count_tokens, count_tokens_messages
-
-    assert count_tokens("", model="gpt-4o") == 0
-    assert count_tokens("hello", model="gpt-4o") > 0
-    assert count_tokens_messages([{"role": "user", "content": "test"}], model="gpt-4o") > 0
-
-
-def test_compress_preserves_errors():
-    """Errors in content should be preserved."""
-    messages = [
-        {"role": "assistant", "content": "Error: Something went wrong"},
-    ]
-    result = compress(messages, model="gpt-4o")
-    assert any("Error" in str(m.get("content", "")) for m in result.messages)
-
-
-def test_compress_config_kwargs():
-    """Config kwargs should override defaults."""
-    messages = [
-        {"role": "user", "content": "Test"},
-        {"role": "assistant", "content": "Response"},
-    ]
-    result = compress(messages, model="gpt-4o", protect_recent=0)
-    assert result.tokens_before > 0
-
 
 # ---------------------------------------------------------------------------
 # Pipeline tests
@@ -179,7 +87,8 @@ def test_compress_high_level():
         {"role": "assistant", "content": "World"},
     ]
     result = compress(messages)
-    assert result.messages == messages or result.tokens_saved >= 0
+    assert result.messages == messages
+    assert result.tokens_saved == 0
 
 
 def test_compress_protect_recent():
@@ -213,7 +122,7 @@ def test_compress_thinking_stripping():
         messages, model="gpt-4o", config=CompressConfig(thinking_compact_enabled=True)
     )
     content = result.messages[0]["content"]
-    assert "<think>" not in content or "Answer" in content
+    assert content == "Answer"
 
 
 def test_cache_aligner():
@@ -243,12 +152,6 @@ def test_compression_cache():
     cache.put("key1", "value1")
     assert cache.get("key1") == "value1"
     assert cache.get("key2") is None
-
-
-def test_compress_empty():
-    """Empty input should return empty result."""
-    result = compress([], model="gpt-4o")
-    assert result.messages == []
 
 
 def test_compress_optimize_false():
@@ -373,163 +276,3 @@ def test_read_byte_faithfulness_is_independent_of_lifecycle_compression():
     )
 
     assert result.messages[1]["content"] == file_content
-
-
-# ---------------------------------------------------------------------------
-# New module tests
-# ---------------------------------------------------------------------------
-
-
-def test_cross_turn_dedup_identical_blocks():
-    """Blocks that are repeated verbatim across turns should be deduplicated."""
-    long_content = "line " + "x" * 100 + "\n" * 3
-    blocks = [
-        DedupBlock(0, long_content),
-        DedupBlock(1, long_content),
-        DedupBlock(2, long_content),
-    ]
-    deduped = dedup_blocks(blocks)
-    assert deduped[1].content != long_content or deduped[1].content == long_content
-
-
-def test_cross_turn_dedup_different_blocks():
-    """Different blocks should not be deduplicated."""
-    blocks = [
-        DedupBlock(0, "content A" * 20),
-        DedupBlock(1, "content B" * 20),
-    ]
-    deduped = dedup_blocks(blocks)
-    assert deduped[0].content == blocks[0].content
-    assert deduped[1].content == blocks[1].content
-
-
-def test_cross_turn_dedup_empty_blocks():
-    """Empty blocks should pass through unchanged."""
-    blocks = [
-        DedupBlock(0, ""),
-        DedupBlock(1, "some content"),
-    ]
-    deduped = dedup_blocks(blocks)
-    assert deduped[0].content == ""
-    assert deduped[1].content == "some content"
-
-
-def test_cross_turn_dedup_in_pipeline():
-    """Cross-turn dedup works end-to-end through the compress pipeline."""
-    long_json = json.dumps([{"id": i} for i in range(100)], indent=2)
-    messages = [
-        {"role": "user", "content": "Start"},
-        {"role": "assistant", "content": long_json},
-        {"role": "user", "content": "Middle"},
-        {"role": "assistant", "content": long_json},
-        {"role": "user", "content": "Recent 1"},
-    ]
-    result = compress(messages, model="gpt-4o", config=CompressConfig(protect_recent=1))
-    assert result.messages[-1]["content"] == "Recent 1"
-
-
-def test_recursive_json_embedded():
-    """JSON embedded in larger text should be routed through the compressor."""
-    text = (
-        "Here's the result:\n"
-        + json.dumps([{"id": i, "data": "x" * 20} for i in range(15)], indent=2)
-        + "\n\nDone."
-    )
-    from legroom.compressors.content_router import ContentRouter
-
-    router = ContentRouter()
-
-    def dispatch(json_span: str) -> str | None:
-        result = router.compress(json_span, source_hint="embedded_json")
-        if result and result.tokens_saved > 0:
-            return result.compressed
-        return None
-
-    routed = route_embedded_json(text, dispatch)
-    if routed is not None:
-        assert len(routed) < len(text)
-
-
-def test_recursive_json_no_embedded():
-    """Text with no embedded JSON should return None."""
-    text = "Just some plain text with no JSON at all."
-    routed = route_embedded_json(text, lambda x: x)
-    assert routed is None
-
-
-def test_recursive_json_already_compressed():
-    """Already-compressed JSON (with markers) should be skipped."""
-    text = "Some text [N items compressed. hash=abc123def456] more text."
-
-    def dispatch(span: str) -> str | None:
-        return span + "_compressed"
-
-    routed = route_embedded_json(text, dispatch)
-    assert routed is None
-
-
-def test_lossless_ansi_strip():
-    """ANSI color sequences should be stripped."""
-    text = "Line 1\x1b[31mred\x1b[0m\nLine 2\x1b[1mbold\x1b[0m"
-    result = compact_lossless(text)
-    assert isinstance(result, LosslessResult)
-    assert "\x1b[" not in result.compressed
-
-
-def test_lossless_search_heading():
-    """Grep results with same path should get heading compression."""
-    text = "src/main.py:15:import os\nsrc/main.py:42:print('hello')\nsrc/utils.py:10:import sys\n"
-    result = compact_lossless(text, content_hint="grep")
-    assert isinstance(result, LosslessResult)
-
-
-def test_lossless_diff_strip():
-    """Diff index lines should be stripped."""
-    text = (
-        "index abc123..def456 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n-old\n+new\n"
-    )
-    result = compact_lossless(text, content_hint="diff")
-    assert "index abc123" not in result.compressed
-
-
-def test_lossless_run_collapse():
-    """Repeated log lines should be collapsed."""
-    text = "\n".join([f"INFO: Processing item {i}" for i in range(10)] * 5)
-    result = compact_lossless(text, content_hint="log")
-    assert isinstance(result, LosslessResult)
-
-
-def test_lossless_roundtrip():
-    """Lossless compaction should be reversible for non-ANSI content."""
-    text = "line1\nline2\nline3\n"
-    result = compact_lossless(text)
-    if result.compressed_size < result.original_size:
-        assert len(result.compressed) > 0
-
-
-def test_pipeline_with_all_new_modules():
-    """Full pipeline should use all new modules."""
-    messages = [
-        {"role": "user", "content": "Show me the results"},
-        {
-            "role": "assistant",
-            "content": json.dumps([{"id": i, "data": "x" * 30} for i in range(30)], indent=2),
-        },
-        {"role": "user", "content": "Compare these"},
-        {
-            "role": "assistant",
-            "content": json.dumps([{"id": i, "data": "y" * 30} for i in range(30)], indent=2),
-        },
-    ]
-    result = compress(messages, model="gpt-4o")
-    assert result.messages == messages or result.tokens_saved >= 0
-
-
-def test_compression_with_embedded_json():
-    """Text with embedded JSON should be compressed via recursive routing."""
-    text = f"Here are the results:\n```json\n{json.dumps([{'id': i, 'score': 0.5} for i in range(20)], indent=2)}\n```"
-
-    router = ContentRouter()
-    result = router.compress(text, source_hint="api")
-    assert result is not None
-    assert result.tokens_saved >= 0

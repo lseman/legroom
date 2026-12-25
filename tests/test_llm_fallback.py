@@ -10,7 +10,7 @@ from legroom.compressors.llm_summarizer import LLMSummarizer
 @pytest.mark.parametrize('configured', [False, True])
 def test_precomputed_fallback_is_used_and_reported(configured, monkeypatch):
     summarizer = LLMSummarizer(api_key='test-only' if configured else None)
-    monkeypatch.setattr(summarizer, '_summarize', lambda *args: None)
+    monkeypatch.setattr(summarizer, '_request', lambda *args: None)
     result = summarizer.compress('Original source evidence. ' * 100, fallback='Retained source evidence.')
     assert result.compressed == 'Retained source evidence.'
     assert result.fallback_used
@@ -46,7 +46,7 @@ async def test_async_failure_and_disabled_paths_report_fallback(monkeypatch):
 
     for configured in (False, True):
         summarizer = LLMSummarizer(api_key='test-only' if configured else None)
-        monkeypatch.setattr(summarizer, '_summarize_async', unavailable)
+        monkeypatch.setattr(summarizer, '_request_async', unavailable)
         result = await summarizer.compress_async('Original evidence.')
         assert result.compressed == 'Original evidence.'
         assert result.fallback_used
@@ -62,7 +62,7 @@ def test_oversized_source_falls_back_without_partial_model_request(monkeypatch):
     def unexpected_request(*args):
         raise AssertionError('oversized source must not be summarized partially')
 
-    monkeypatch.setattr(summarizer, '_summarize', unexpected_request)
+    monkeypatch.setattr(summarizer, '_request', unexpected_request)
     result = summarizer.compress(source)
     assert result.compressed == source
     assert result.fallback_used
@@ -83,7 +83,7 @@ async def test_async_oversized_source_preserves_entire_document(monkeypatch):
     async def unexpected_request(*args):
         raise AssertionError('oversized source must not be summarized partially')
 
-    monkeypatch.setattr(summarizer, '_summarize_async', unexpected_request)
+    monkeypatch.setattr(summarizer, '_request_async', unexpected_request)
     result = await summarizer.compress_async(source)
     assert result.compressed == source
     assert result.fallback_used
@@ -150,12 +150,12 @@ def test_completed_model_text_is_still_accepted(mode, content, monkeypatch):
 @pytest.mark.asyncio
 async def test_summary_without_token_savings_uses_fallback(summary, monkeypatch):
     summarizer = LLMSummarizer(api_key='test-only')
-    monkeypatch.setattr(summarizer, '_summarize', lambda *args: summary)
+    monkeypatch.setattr(summarizer, '_request', lambda *args: summary)
 
     async def generated(*args):
         return summary
 
-    monkeypatch.setattr(summarizer, '_summarize_async', generated)
+    monkeypatch.setattr(summarizer, '_request_async', generated)
     source = 'Original source evidence.'
     result = summarizer.compress(source, fallback='Source evidence.')
     assert result.compressed == 'Source evidence.'
@@ -170,7 +170,7 @@ async def test_summary_without_token_savings_uses_fallback(summary, monkeypatch)
 def test_structured_value_extraction_is_not_rejected_for_representation_overhead(monkeypatch):
     summarizer = LLMSummarizer(api_key='test-only')
     extracted = '{"approval_code": "KEY_73", "source": "explicitly extracted value"}'
-    monkeypatch.setattr(summarizer, '_extract_values', lambda *args: extracted)
+    monkeypatch.setattr(summarizer, '_request', lambda *args: extracted)
     result = summarizer.compress('KEY_73', mode='extract_values')
     assert result.compressed == extracted
     assert not result.fallback_used
@@ -190,9 +190,11 @@ async def test_summarizer_preserves_base_url_in_every_request_path(base, expecte
     from legroom.compressors import llm_summarizer as module
 
     urls = []
+    payloads = []
 
     def respond(url, **kwargs):
         urls.append(url)
+        payloads.append(kwargs["json"])
         return httpx.Response(200, json={'choices': [{'message': {'content': '{"value":"KEY_73"}'}, 'finish_reason': 'stop'}]},
                               request=httpx.Request('POST', url))
 
@@ -214,3 +216,7 @@ async def test_summarizer_preserves_base_url_in_every_request_path(base, expecte
         assert not summarizer.compress(source, mode=mode).fallback_used
         assert not (await summarizer.compress_async(source, mode=mode)).fallback_used
     assert urls == [expected] * 4
+    assert payloads[0] == payloads[1]
+    assert payloads[2] == payloads[3]
+    assert [m["role"] for m in payloads[0]["messages"]] == ["system", "user"]
+    assert payloads[2]["response_format"] == {"type": "json_object"}

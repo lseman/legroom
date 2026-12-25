@@ -438,8 +438,6 @@ class TestKVCacheFingerprinting:
 
 @pytest.mark.parametrize("has_prefix", [False, True])
 def test_contiguous_prefix_boundary_across_caches(has_prefix):
-    from legroom.proxy.compression_cache import CompressionResultCache
-
     prefix = [{"role": "system", "content": "initial"}] if has_prefix else []
     tail = [
         {"role": "user", "content": "question"},
@@ -455,7 +453,6 @@ def test_contiguous_prefix_boundary_across_caches(has_prefix):
         result = kv.get_or_compute(messages, "gpt-4o", compress_fn)
         assert result.prefix_messages == prefix
         assert result.tail_messages == tail
-        assert CompressionResultCache._extract_tail(messages, "gpt-4o")[1] == tail
     assert compress_fn.call_count == (2 if has_prefix else 0)
 
 

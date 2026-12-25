@@ -826,8 +826,15 @@ def test_interval_classification_matches_naive_oracle():
         FileOperation,
         ReadState,
         _classify_reads,
-        _read_covers,
     )
+
+    def _read_covers(later: FileOperation, earlier: FileOperation) -> bool:
+        if later.read_offset is None and later.read_limit is None:
+            return True
+        if later.read_limit is None or earlier.read_limit is None:
+            return False
+        start, other = later.read_offset or 0, earlier.read_offset or 0
+        return start <= other and start + later.read_limit >= other + earlier.read_limit
 
     randomizer = random.Random(924)
     for _ in range(200):

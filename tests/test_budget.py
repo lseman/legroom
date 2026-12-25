@@ -59,33 +59,33 @@ class TestBudgetCompressorInit:
 class TestBudgetResolution:
     def test_gpt4o_budget(self):
         bc = BudgetCompressor()
-        budget = bc._resolve_budget("gpt-4o", 1000)
+        budget = bc._resolve_budget("gpt-4o")
         assert budget == int(128_000 * 0.80)  # 102400
 
     def test_claude_budget(self):
         bc = BudgetCompressor()
-        budget = bc._resolve_budget("claude-3-5-sonnet", 1000)
+        budget = bc._resolve_budget("claude-3-5-sonnet")
         assert budget == int(200_000 * 0.80)  # 160000
 
     def test_unknown_model_fallback(self):
         bc = BudgetCompressor()
-        budget = bc._resolve_budget("unknown-model", 1000)
+        budget = bc._resolve_budget("unknown-model")
         assert budget == int(32_000 * 0.80)  # 25600
 
     def test_explicit_budget_overrides_model(self):
         bc = BudgetCompressor(target_budget=10_000)
-        budget = bc._resolve_budget("gpt-4o", 1000)
+        budget = bc._resolve_budget("gpt-4o")
         assert budget == 10_000
 
     def test_min_budget_floor(self):
         # min_budget is a floor — model-derived budget wins if higher
         bc = BudgetCompressor(min_budget=50_000)
-        budget = bc._resolve_budget("gpt-4o", 1000)
+        budget = bc._resolve_budget("gpt-4o")
         assert budget == 102_400  # model-derived > min_budget
 
         # When model-derived is below min_budget, min_budget wins
         bc2 = BudgetCompressor(min_budget=200_000)
-        budget2 = bc2._resolve_budget("gpt-4o", 1000)
+        budget2 = bc2._resolve_budget("gpt-4o")
         assert budget2 == 200_000
 
 
@@ -323,7 +323,7 @@ def test_budget_options_reject_invalid_values():
 
 
 def test_unknown_model_respects_minimum_budget():
-    assert BudgetCompressor(min_budget=50_000)._resolve_budget("unknown", 100) == 50_000
+    assert BudgetCompressor(min_budget=50_000)._resolve_budget("unknown") == 50_000
 
 
 def test_normal_compression_is_measured_before_escalation(monkeypatch):

@@ -10,33 +10,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .._json import strict_loads
 from .evaluation import _same_json_values
 from .replay_summary import MODEL_ANSWER_RUNNER_KIND
 from .task_replay import TaskReplayRequest, TaskRunResult
 
 _MAX_RESPONSE_BYTES = 1_000_000
-
-
-def _strict_json(raw: str | bytes) -> Any:
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON field")
-            result[key] = value
-        return result
-
-    def reject_constant(value: str) -> None:
-        raise ValueError("nonstandard JSON constant")
-
-    def finite_float(value: str) -> float:
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError("nonfinite JSON number")
-        return number
-
-    return json.loads(raw, object_pairs_hook=unique_object,
-                      parse_constant=reject_constant, parse_float=finite_float)
 
 
 @dataclass(frozen=True)
@@ -103,7 +82,7 @@ class ModelAnswerRunner:
             expected_json = json.dumps(expected, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
             if len(expected_json.encode("utf-8")) > 64 * 1024:
                 raise ValueError("expected answer exceeds capture limit")
-            canonical = _strict_json(expected_json)
+            canonical = strict_loads(expected_json)
             if not _same_json_values(expected, canonical):
                 raise ValueError("expected answer must contain JSON values")
         except (ValueError, TypeError, RecursionError):
@@ -187,7 +166,7 @@ class ModelAnswerRunner:
                 if len(raw) + len(chunk) > _MAX_RESPONSE_BYTES:
                     raise ValueError("model response exceeds capture limit")
                 raw.extend(chunk)
-        document = _strict_json(bytes(raw))
+        document = strict_loads(bytes(raw))
         choices = document.get("choices") if isinstance(document, dict) else None
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ValueError("expected exactly one completion")
@@ -200,7 +179,7 @@ class ModelAnswerRunner:
             raise ValueError("incomplete or unsupported model answer")
         if len(message["content"].encode("utf-8")) > 64 * 1024:
             raise ValueError("model answer exceeds capture limit")
-        answer = _strict_json(message["content"])
+        answer = strict_loads(message["content"])
         if not isinstance(answer, dict):
             raise ValueError("model answer must be a JSON object")
         observation: dict[str, Any] = {key: document[key] for key in ("id", "model") if isinstance(document.get(key), str)}

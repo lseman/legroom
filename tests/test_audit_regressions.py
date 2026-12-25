@@ -203,3 +203,13 @@ def test_kv_prefix_pointer_is_resolvable_from_prompt():
     )
     assert result.messages[1]["content"].startswith("[same prefix as message 0]")
     assert "[prefix_" not in result.messages[1]["content"]
+
+
+def test_prefix_threshold_counts_messages_not_pair_matches():
+    prefix = "shared prefix " * 20
+    messages = [{"role": "assistant", "content": prefix + suffix} for suffix in "abc"]
+    result = KVOptimizer(min_occurrences=4).optimize([*messages, {"role": "user", "content": "other"}])
+    assert result.prefix_dedup_count == 0
+    assert result.transforms_applied == []
+    assert result.tokens_before == result.tokens_after
+    assert result.messages[:3] == messages

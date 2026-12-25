@@ -11,8 +11,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..runtime.stable_prefix import _prefix_length
-
 
 @dataclass(frozen=True)
 class CachedCompression:
@@ -61,35 +59,6 @@ class CompressionResultCache:
     # ------------------------------------------------------------------ #
     # Prefix-aware key (llama.cpp / StablePrefixCache)
     # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _extract_tail(
-        messages: list[dict[str, Any]], model: str
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """Return (prefix_hash, tail_messages) for prefix-aware caching.
-
-        The stable prefix consists of system / tool / function messages
-        — the part that repeats verbatim across turns. Everything from
-        the first user or assistant message onward is the "tail".
-
-        Returns a SHA-256 hex prefix of the original prefix content so
-        that cache entries are partitioned by prefix. Two requests with
-        the same tail but different prefixes get independent cache slots.
-        """
-        end = _prefix_length(messages)
-        prefix, tail = messages[:end], messages[end:]
-
-        prefix_hash = (
-            "sp:" + hashlib.sha256(
-                json.dumps(
-                    [model, *prefix],
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest()
-        )
-        return prefix_hash, tail
 
     @staticmethod
     def tail_key(

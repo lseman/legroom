@@ -8,13 +8,13 @@ commands implicitly.
 from __future__ import annotations
 
 import json
-import math
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from .._json import InvalidJSONValue, strict_loads
 from .evaluation import Fixture, Messages, TaskEvaluation
 from .subprocess_io import process_environment, run_bounded_process, validate_process_options
 
@@ -123,10 +123,9 @@ class SubprocessTaskRunner:
         if len(stdout.encode("utf-8")) > _MAX_CAPTURE_BYTES:
             raise TaskRunnerProtocolError("task runner output exceeded 1 MB")
         try:
-            document = json.loads(
-                stdout, object_pairs_hook=_unique_result_object,
-                parse_constant=_reject_result_constant, parse_float=_finite_result_float,
-            )
+            document = strict_loads(stdout)
+        except InvalidJSONValue as exc:
+            raise TaskRunnerProtocolError(str(exc)) from exc
         except json.JSONDecodeError as exc:
             if completed.returncode != 0:
                 return TaskRunResult(
@@ -160,26 +159,6 @@ class SubprocessTaskRunner:
             environment=self.environment, error_type=TaskRunnerProtocolError, label="task runner",
             max_capture_bytes=_MAX_CAPTURE_BYTES, max_detail_chars=_MAX_DETAIL_CHARS,
         )
-
-
-def _unique_result_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise TaskRunnerProtocolError(f"duplicate task runner result field: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_result_constant(value: str) -> None:
-    raise TaskRunnerProtocolError(f"nonstandard task runner JSON constant: {value}")
-
-
-def _finite_result_float(value: str) -> float:
-    result = float(value)
-    if not math.isfinite(result):
-        raise TaskRunnerProtocolError("task runner JSON number must be finite")
-    return result
 
 
 def _parse_result(document: Any) -> TaskRunResult:

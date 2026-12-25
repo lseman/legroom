@@ -1,36 +1,11 @@
-"""KV cache fingerprinting for token sequence matching.
-
-This module provides deterministic fingerprinting for token sequences
-to enable KV cache matching and similarity detection. It works by:
-
-1. Generating deterministic fingerprints from token sequences
-2. Comparing token sequences for similarity
-3. Caching fingerprints for fast lookup
-
-This is critical for llama.cpp's KV cache which matches tokenized
-prefixes byte-for-byte. By fingerprinting token sequences, we can:
-
-1. Detect when two requests produce identical token sequences
-2. Measure similarity between different token sequences
-3. Optimize normalization based on actual token patterns
-
-Usage::
-
-    from legroom.compressors.kv_cache_fingerprinter import KVCacheFingerprinter
-
-    fingerprinter = KVCacheFingerprinter()
-    fp = fingerprinter.fingerprint("text to fingerprint")
-    similarity = fingerprinter.similarity(fp1, fp2)
-
-Research reference: "CacheLLM: Enhancing KV Cache Reuse with Dynamic Fingerprinting" (NeurIPS 2024)
-"""
+"""Short prefix fingerprints for local token-sequence comparisons."""
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
 
-import tiktoken
+from ..analysis.tokenizer import get_encoding
 
 
 @dataclass(frozen=True)
@@ -89,17 +64,7 @@ class KVCacheFingerprinter:
     # Number of top tokens for fast comparison
     _TOP_TOKENS_LENGTH = 16
 
-    def __init__(self) -> None:
-        self._encodings: dict[str, tiktoken.Encoding] = {}
-
-    def get_encoding(self, model: str = "gpt-4o") -> tiktoken.Encoding:
-        """Get or create the tiktoken encoding for a model."""
-        if model not in self._encodings:
-            try:
-                self._encodings[model] = tiktoken.encoding_for_model(model)
-            except KeyError:
-                self._encodings[model] = tiktoken.get_encoding("cl100k_base")
-        return self._encodings[model]
+    get_encoding = staticmethod(get_encoding)
 
     def fingerprint(
         self, text: str, model: str = "gpt-4o"
@@ -114,25 +79,7 @@ class KVCacheFingerprinter:
             KVCacheFingerprint with deterministic hash.
         """
         encoding = self.get_encoding(model)
-        tokens = encoding.encode(text)
-
-        # Use first 64 tokens for fingerprint
-        fingerprint_tokens = tokens[: self._FINGERPRINT_LENGTH]
-
-        # Generate deterministic fingerprint
-        data = ",".join(str(t) for t in fingerprint_tokens)
-        fingerprint = hashlib.md5(data.encode()).hexdigest()
-
-        # Store top tokens for fast comparison
-        top_tokens = tokens[: self._TOP_TOKENS_LENGTH]
-        top_tokens_str = ",".join(str(t) for t in top_tokens)
-
-        return KVCacheFingerprint(
-            fingerprint=fingerprint,
-            token_count=len(tokens),
-            top_tokens=top_tokens,
-            top_tokens_str=top_tokens_str,
-        )
+        return self.fingerprint_tokens(encoding.encode_ordinary(text))
 
     def fingerprint_tokens(
         self, tokens: list[int]
@@ -187,9 +134,6 @@ class KVCacheFingerprinter:
 
         intersection = top1 & top2
         union = top1 | top2
-
-        if not union:
-            return 0.0
 
         return len(intersection) / len(union)
 

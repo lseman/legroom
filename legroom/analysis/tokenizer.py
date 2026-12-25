@@ -22,73 +22,9 @@ import tiktoken
 # Full digests keep count-cache identities independent of short hash prefixes.
 _hash_func = hashlib.sha256
 
-_MODEL_TO_ENCODING: dict[str, str] = {
-    "gpt-4o": "o200k_base",
-    "gpt-4o-mini": "o200k_base",
-    "gpt-4": "cl100k_base",
-    "gpt-3.5-turbo": "cl100k_base",
-    # Approximated via cl100k_base — see module docstring.
-    "claude-3-5-sonnet": "cl100k_base",
-    "claude-3-opus": "cl100k_base",
-    "claude-3-haiku": "cl100k_base",
-    # Claude 3.5/4 family (tiktoken cl100k_base is a reasonable approximation)
-    "claude-3-5-sonnet-latest": "cl100k_base",
-    "claude-3-5-haiku": "cl100k_base",
-    "claude-3-7-sonnet": "cl100k_base",
-    "claude-3-7-sonnet-latest": "cl100k_base",
-    "claude-4-0": "cl100k_base",
-    "claude-4-sonnet": "cl100k_base",
-    "claude-sonnet-4-0-20250514": "cl100k_base",
-    "claude-opus-4-0": "cl100k_base",
-    "claude-opus-4-0-20250514": "cl100k_base",
-    "claude-haiku-4-0": "cl100k_base",
-    # Claude 3 family
-    "claude-3-opus-20240229": "cl100k_base",
-    "claude-3-sonnet-20240229": "cl100k_base",
-    "claude-3-haiku-20240307": "cl100k_base",
-    # Google Gemini family
-    "gemini-2.0-flash": "cl100k_base",
-    "gemini-2.5-pro": "cl100k_base",
-    "gemini-2.5-flash": "cl100k_base",
-    "gemini-1.5-pro": "cl100k_base",
-    "gemini-1.5-flash": "cl100k_base",
-    # OpenAI o-series
-    "o1": "o200k_base",
-    "o1-mini": "o200k_base",
-    "o3-mini": "o200k_base",
-    "o4-mini": "o200k_base",
-    "o1-preview": "cl100k_base",
-    # OpenAI GPT-4 Turbo and variants
-    "gpt-4-turbo": "cl100k_base",
-    "gpt-4-turbo-preview": "cl100k_base",
-    "gpt-4-0125": "cl100k_base",
-    "gpt-4-1106": "cl100k_base",
-    # Mistral models
-    "mistral-large": "cl100k_base",
-    "mistral-small": "cl100k_base",
-    "codestral": "cl100k_base",
-    # Meta/Llama
-    "llama-3": "cl100k_base",
-    "llama-3.1": "cl100k_base",
-    "llama-3.3": "cl100k_base",
-    "llama-4": "cl100k_base",
-    # Qwen
-    "qwen-2.5": "cl100k_base",
-    "qwen-3": "cl100k_base",
-    # Anthropic Claude 3.5/4 variants
-    "claude-3-5-haiku-latest": "cl100k_base",
-    "claude-3-7-sonnet-20250219": "cl100k_base",
-    "claude-4-sonnet-20250514": "cl100k_base",
-    # Google Gemini 3.x
-    "gemini-3.0-flash": "cl100k_base",
-    "gemini-3.0-pro": "cl100k_base",
-    # Cohere
-    "command-r": "cl100k_base",
-    "command-r-plus": "cl100k_base",
-    # Amazon Nova
-    "nova-lite": "cl100k_base",
-    "nova-pro": "cl100k_base",
-}
+# All other unknown model names use the same cl100k approximation.
+_O200K_FALLBACKS = frozenset({"gpt-4o", "gpt-4o-mini", "o1", "o1-mini", "o3-mini", "o4-mini"})
+
 
 class _TokenCache:
     """LRU cache for token counts keyed by (encoding identity, text hash).
@@ -152,14 +88,13 @@ token_cache = _TokenCache()
 
 
 @lru_cache(maxsize=128)
-def get_encoding(model: str) -> tiktoken.Encoding:
+def get_encoding(model: str = "gpt-4o") -> tiktoken.Encoding:
     """Resolve a model's encoding with bounded, thread-safe alias retention."""
     try:
-        enc = tiktoken.encoding_for_model(model)
+        return tiktoken.encoding_for_model(model)
     except KeyError:
-        encoding_name = _MODEL_TO_ENCODING.get(model, "cl100k_base")
-        enc = tiktoken.get_encoding(encoding_name)
-    return enc
+        encoding_name = "o200k_base" if model in _O200K_FALLBACKS else "cl100k_base"
+        return tiktoken.get_encoding(encoding_name)
 
 
 def count_tokens(text: str, model: str = "gpt-4o") -> int:

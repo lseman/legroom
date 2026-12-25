@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
+
+from .._json import parse_tool_arguments
 
 _CCR_PATTERNS = [
     # Pattern 1: [N items compressed. hash=abc123]
@@ -31,21 +32,7 @@ def parse_retrieval_arguments(raw: Any) -> str | None:
     if not isinstance(raw, str) or len(raw) > 4096:
         return None
 
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate retrieval argument key")
-            result[key] = value
-        return result
-
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"nonstandard JSON constant: {value}")
-
-    try:
-        args = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
-    except (ValueError, TypeError, RecursionError):
-        return None
+    args = parse_tool_arguments(raw)
     key = args.get("hash") if isinstance(args, dict) else None
     return key if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{1,64}", key) else None
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..analysis.tokenizer import count_tokens_messages
 from .balanced_end import find_balanced_end_bytes
 from .literal_regions import has_source_context, skip_literal_region
 from .tool_schema_canonicalizer import ToolSchemaCanonicalizer
@@ -110,7 +111,7 @@ class JsonCanonicalizer:
             return JsonCanonicalizeResult(messages=messages)
 
         protected = protected_indices or set()
-        tokens_before = _count_tokens_messages(messages)
+        tokens_before = count_tokens_messages(messages)
         result = list(messages)
 
         tool_call_canonicalized = 0
@@ -151,7 +152,7 @@ class JsonCanonicalizer:
                 if canonical_tool_calls != list(tool_calls):
                     result[i] = {**msg, "tool_calls": canonical_tool_calls}
 
-        tokens_after = _count_tokens_messages(result)
+        tokens_after = count_tokens_messages(result)
         canonicalized_count = 0
         for i, msg in enumerate(result):
             orig_content = messages[i].get("content", "")
@@ -332,9 +333,3 @@ def _find_json_spans(text: str) -> list[tuple[int, int]]:
         i += 1
 
     return spans
-
-
-def _count_tokens_messages(messages: list[dict[str, Any]]) -> int:
-    """Count tokens in messages (inline to avoid circular import)."""
-    from ..analysis.tokenizer import count_tokens_messages as _ctm
-    return _ctm(messages, "gpt-4o")

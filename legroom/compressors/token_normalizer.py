@@ -12,7 +12,7 @@ import hashlib
 import struct
 from dataclasses import dataclass
 
-import tiktoken
+from ..analysis.tokenizer import get_encoding
 
 
 @dataclass(frozen=True)
@@ -35,17 +35,7 @@ class TokenNormalizationResult:
 class TokenNormalizer:
     """Verify local token sequences and fingerprints without rewriting source."""
 
-    def __init__(self) -> None:
-        self._encodings: dict[str, tiktoken.Encoding] = {}
-
-    def get_encoding(self, model: str = "gpt-4o") -> tiktoken.Encoding:
-        """Get or create the model's encoding without reusing another model's."""
-        if model not in self._encodings:
-            try:
-                self._encodings[model] = tiktoken.encoding_for_model(model)
-            except KeyError:
-                self._encodings[model] = tiktoken.get_encoding("cl100k_base")
-        return self._encodings[model]
+    get_encoding = staticmethod(get_encoding)
 
     def verify(
         self,

@@ -103,3 +103,13 @@ def test_token_fingerprints_cover_tail_evidence_and_encoding():
     assert normalizer.verify('', model='gpt-4', backend='llama_cpp').token_fingerprint != normalizer.verify(
         '', model='gpt-4o', backend='llama_cpp',
     ).token_fingerprint
+
+
+def test_fingerprint_matches_direct_tokens_with_literal_special_spellings():
+    from legroom.compressors.kv_cache_fingerprinter import KVCacheFingerprinter
+
+    fingerprinter = KVCacheFingerprinter()
+    text = "literal <|endoftext|> in source"
+    for model in ("gpt-4o", "gpt-4", "local-alias"):
+        tokens = get_encoding(model).encode_ordinary(text)
+        assert fingerprinter.fingerprint(text, model) == fingerprinter.fingerprint_tokens(tokens)

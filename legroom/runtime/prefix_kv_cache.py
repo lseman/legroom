@@ -48,7 +48,6 @@ from ..analysis.tokenizer import count_tokens_messages
 from ..compressors.kv_cache_fingerprinter import KVCacheFingerprinter
 from ..runtime.stable_prefix import (
     StablePrefixCache,
-    _prefix_key,
     _prefix_length,
 )
 
@@ -368,7 +367,7 @@ class PrefixKVCache:
         Returns:
             Cache key for the prefix portion.
         """
-        return _prefix_key(messages, model)
+        return self._stable_prefix_cache.key_for_messages(messages, model)
 
     def get_or_compute_prefix(
         self,
