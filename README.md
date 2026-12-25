@@ -78,7 +78,7 @@ Run `legroom savings` to see estimated token savings across sessions.
 - [CLI guide](docs/cli.md) covers cache audits, MCP, and the SDK worker.
 - [Proxy setup](docs/proxy.md) covers client configuration, llama.cpp, and the dashboard.
 - [Compression pipeline](docs/compression.md) explains how each format is handled and where information can be lost.
-- [ML setup](docs/models.md) covers local inference and semantic deduplication.
+- [ML setup](docs/models.md) covers local token-retention inference.
 - [Benchmarks](docs/evaluation.md) and [agent evaluation](docs/agent-optimization.md) explain how to measure savings and check task outcomes.
 - [Migration notes](docs/cleanup.md) list breaking changes and replacements.
 

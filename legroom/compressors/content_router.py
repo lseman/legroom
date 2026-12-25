@@ -21,7 +21,6 @@ from .log_compressor import LogCompressor
 from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
-from .semantic_dedup import SemanticDedup
 from .smart_crusher import SmartCrusher
 from .text_compressor import TextCompressor
 from .yaml_compressor import YAMLCompressor
@@ -111,8 +110,7 @@ class ContentRouter:
         llm_timeout: float = 30.0,
         text_keep_ratio: float = 0.5,
         cache_max_bytes: int = 16 * 1024 * 1024,
-        text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
-        semantic_selector: SemanticDedup | None = None,
+        text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
     ) -> None:
         self._detector = ContentDetector()
         self._crusher = SmartCrusher()
@@ -121,7 +119,6 @@ class ContentRouter:
         self._code_compressor = CodeCompressor()
         self._text_compressor = TextCompressor(
             keep_ratio=text_keep_ratio, selection_strategy=text_selection_strategy,
-            semantic_selector=semantic_selector,
         )
         self._markdown_compressor = MarkdownCompressor()
         self._html_compressor = HTMLCompressor()

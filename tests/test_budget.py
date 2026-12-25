@@ -296,12 +296,11 @@ def test_aggressiveness_preserves_paths_and_stricter_caller_settings():
     config = CompressConfig(
         text_keep_ratio=0.2, retention_threshold=0.15,
         min_compression_ratio=0.01, ml_model_path="custom.onnx",
-        ml_tokenizer_path="custom.json", semantic_dedup_model_path="semantic.onnx",
+        ml_tokenizer_path="custom.json",
     )
     adjusted = BudgetCompressor()._apply_aggressiveness(config, 0.5)
     assert adjusted.ml_model_path == config.ml_model_path
     assert adjusted.ml_tokenizer_path == config.ml_tokenizer_path
-    assert adjusted.semantic_dedup_model_path == config.semantic_dedup_model_path
     assert adjusted.text_keep_ratio < config.text_keep_ratio
     assert adjusted.retention_threshold >= config.retention_threshold
     assert adjusted.min_compression_ratio <= config.min_compression_ratio

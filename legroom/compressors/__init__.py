@@ -16,7 +16,6 @@ from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .recursive_json import route_embedded_json
 from .search_compressor import SearchCompressor
-from .semantic_dedup import SemanticDedup, SemanticDedupResult
 from .sequential_normalizer import SeqNormalizeResult, SequentialNumberNormalizer
 from .smart_crusher import SmartCrusher, SmartCrusherConfig, expand_records
 from .text_compressor import TextCompressor
@@ -48,8 +47,6 @@ __all__ = [
     "MLTextCompressor",
     "MarkdownCompressor",
     "SearchCompressor",
-    "SemanticDedup",
-    "SemanticDedupResult",
     "SeqNormalizeResult",
     "SequentialNumberNormalizer",
     "SmartCrusher",

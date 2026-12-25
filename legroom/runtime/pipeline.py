@@ -32,7 +32,6 @@ from ..compressors.kv_cache_optimizer import KVOptimizer
 from ..compressors.lossless_compaction import compact_lossless
 from ..compressors.models import apply_profile
 from ..compressors.recursive_json import route_embedded_json
-from ..compressors.semantic_dedup import SemanticDedup, SemanticDedupResult
 from ..compressors.text_compressor import _protected_sentence_indices, _split_sentences_cached
 from ..compressors.tool_schema_compressor import ToolSchemaCompressor
 from ..output.shaper import OutputShaper
@@ -238,11 +237,9 @@ class CompressPhase:
         calibration_decay_factor: float = 0.95,
         calibration_output_path: str | None = None,
         text_keep_ratio: float = 0.5,
-        text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
-        semantic_selector: SemanticDedup | None = None,
+        text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
     ) -> None:
         self._router = ContentRouter(
-            semantic_selector=semantic_selector,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -497,11 +494,6 @@ class TransformPipeline:
         calibration_output_path: str | None = None,
         ml_min_compression_ratio: float = 0.1,
         compression_store: CompressionStore | None = None,
-        semantic_dedup_enabled: bool = False,
-        semantic_dedup_threshold: float = 0.85,
-        semantic_dedup_model_path: str | None = None,
-        semantic_dedup_config_path: str | None = None,
-        semantic_dedup_vocab_path: str | None = None,
         kv_cache_optimization_enabled: bool = False,
         kv_cache_min_prefix_bytes: int = 100,
         kv_cache_min_occurrences: int = 2,
@@ -510,7 +502,7 @@ class TransformPipeline:
         stable_prefix_cache_enabled: bool = False,
         stable_prefix_cache_maxsize: int = 64,
         text_keep_ratio: float = 0.5,
-        text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
+        text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
         *,
         shared_prefix_cache: StablePrefixCache | None = None,
     ) -> None:
@@ -530,14 +522,7 @@ class TransformPipeline:
         self._stable_prefix_cache = shared_prefix_cache
         if stable_prefix_cache_enabled and self._stable_prefix_cache is None:
             self._stable_prefix_cache = StablePrefixCache(maxsize=stable_prefix_cache_maxsize)
-        selector = None
-        if text_selection_strategy == "semantic":
-            selector = SemanticDedup(
-                model_path=semantic_dedup_model_path, vocab_path=semantic_dedup_vocab_path,
-                threshold=semantic_dedup_threshold,
-            )
         self.compressor = CompressPhase(
-            semantic_selector=selector,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -558,14 +543,6 @@ class TransformPipeline:
         )
         self.thinking_compactor = ThinkingCompactor()
         self.output_shaper = OutputShaper(verbosity_level=verbosity_level)
-        # Semantic dedup — created lazily in apply() when config is known
-        self._semantic_dedup_enabled = semantic_dedup_enabled
-        self._semantic_dedup_threshold = semantic_dedup_threshold
-        self._semantic_dedup_model_path = semantic_dedup_model_path
-        self._semantic_dedup_config_path = semantic_dedup_config_path
-        self._semantic_dedup_vocab_path = semantic_dedup_vocab_path
-        self._semantic_dedup: SemanticDedup | None = None
-
         # Prefix pointers would break llama.cpp cache hits.
         self._kv_optimizer = (
             KVOptimizer(
@@ -821,39 +798,6 @@ class TransformPipeline:
                 return PhaseProposal(output, warnings=warnings)
 
             run_phase("json_canonicalization", canonicalize)
-
-        if self._semantic_dedup_enabled:
-            if self._semantic_dedup is None:
-                self._semantic_dedup = SemanticDedup(
-                    model_path=self._semantic_dedup_model_path or config.semantic_dedup_model_path,
-                    config_path=self._semantic_dedup_config_path
-                    or config.semantic_dedup_config_path,
-                    vocab_path=self._semantic_dedup_vocab_path or config.semantic_dedup_vocab_path,
-                    threshold=getattr(
-                        config, "semantic_dedup_threshold", self._semantic_dedup_threshold
-                    ),
-                    protect_recent=config.protect_recent,
-                )
-            semantic_dedup = self._semantic_dedup
-
-            def semantic(value: Messages) -> PhaseProposal:
-                dedup_result: SemanticDedupResult = semantic_dedup.dedup(value, model=model)
-                output = _restore_read_results(dedup_result.messages, fresh_read_snapshots)
-                warnings = tuple(dedup_result.warnings)
-                if dedup_result.dedup_count > 0:
-                    warnings += (
-                        (
-                            f"semantic_dedup: {dedup_result.dedup_count} semantically "
-                            f"similar blocks replaced, {dedup_result.tokens_saved} tokens saved"
-                        ),
-                    )
-                return PhaseProposal(
-                    output,
-                    metadata={"dedup_count": dedup_result.dedup_count},
-                    warnings=warnings,
-                )
-
-            run_phase("semantic_dedup", semantic, confidence=config.semantic_dedup_threshold)
 
         if self._kv_optimizer is not None:
             kv_optimizer = self._kv_optimizer

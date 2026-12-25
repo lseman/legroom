@@ -145,8 +145,7 @@ expanding strings into ASCII escapes. Japanese, Arabic, and decomposed accented
 values round-trip without normalization; unpaired-surrogate input remains an
 unchanged no-op. The main 18-trace corpus includes a complete 30-record Japanese
 round-trip check. Its full context compresses from 1,240 to 740 estimated tokens
-and fits the 75% target. The earlier 17-trace semantic comparison is frozen in
-`benchmarks/semantic-evidence-suite-v1.json` for reproducibility.
+and fits the 75% target.
 
 Table row-run selection measures compact JSON with the same separators used
 for the emitted matrix. This avoids missing beneficial repeated-row encodings

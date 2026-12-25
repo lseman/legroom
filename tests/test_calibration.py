@@ -8,10 +8,10 @@ def test_calibration_disables_reliably_failing_phase():
         CalibrationConfig(min_samples=4, window_size=10, minimum_success_rate=0.5)
     )
     for _ in range(4):
-        controller.record({"name": "semantic_dedup", "status": "failed"})
-    snapshot = controller.snapshot("semantic_dedup")
+        controller.record({"name": "cross_turn_dedup", "status": "failed"})
+    snapshot = controller.snapshot("cross_turn_dedup")
     assert snapshot.disabled
-    assert controller.disabled_phases == ("semantic_dedup",)
+    assert controller.disabled_phases == ("cross_turn_dedup",)
 
 
 def test_calibration_uses_downstream_quality_signal():

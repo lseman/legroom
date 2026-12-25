@@ -707,19 +707,6 @@ def test_frozen_ml_suite_retains_its_sixteen_trace_comparison_scope():
     assert all(fixture == main_by_name[fixture.name] for fixture in frozen.fixtures)
 
 
-def test_frozen_semantic_suite_retains_its_seventeen_trace_scope():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1] / 'benchmarks'
-    frozen = EvaluationSuite.load(root / 'semantic-evidence-suite-v1.json')
-    current = EvaluationSuite.load(root / 'suite-v1.json')
-    assert len(frozen.fixtures) == 17
-    assert len(current.fixtures) >= 18
-    assert 'unicode_record_evidence' not in {fixture.name for fixture in frozen.fixtures}
-    by_name = {fixture.name: fixture for fixture in current.fixtures}
-    assert all(fixture == by_name[fixture.name] for fixture in frozen.fixtures)
-
-
 def test_native_query_identifier_does_not_supply_missing_retention_evidence():
     source = {'role': 'assistant', 'content': 'The archive is unavailable.'}
     query = {'role': 'user', 'content': '请查询ZQK_8841的来源。'}

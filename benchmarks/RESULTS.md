@@ -1,8 +1,7 @@
 # Current offline benchmark evidence
 
 See the separate [adaptive selection comparison](adaptive-replay.md) for the
-newer paired local model replay and 19-trace results. The [semantic prose
-comparison](prose-replay.md) covers three additional paraphrase tasks.
+newer paired local model replay and 19-trace results.
 
 The current 19-trace suite includes a llama.cpp pipeline strategy and literal-value
 coverage. Normal Legroom, MMR, and `legroom_llama` pass every declared retention
@@ -96,58 +95,7 @@ duplicate counts, source whitespace, diagnostics, and full query-relevant rows.
 This reduces `search_evidence` from 661 to 591 estimated tokens and
 `delayed_constraint` from 270 to 258. Normal Legroom's summed output falls by
 82 tokens, from 14,247 to 14,165, and its 75% budget fit improves from 9/17 to
-10/17. The qualification rule also rejects duplicate fixture rows. Recent optional semantic-dedup
-changes isolate and synchronize model caches, reject incomplete tokenization,
-coalesce repeated inputs, cap inference batches, serialize initialization, and
-apply risk protection for direct callers. The standard strategies keep semantic
-deduplication disabled, so this refresh establishes default-path regression
-coverage rather than semantic-model quality or throughput gains.
-
-The [semantic lexical-filter microbenchmark](semantic-candidates.json) compares
-exhaustive scanning with an exact posting index over 2,000 messages. Across three
-local repetitions, median seconds are 0.662→0.003 for disjoint vocabularies,
-0.399→0.011 for clustered text (39,000 candidate pairs), and 0.703→0.132 when all
-messages share a common word. Candidate outputs match exactly. Seeded differential
-tests also cover threshold zero, underflowing squared thresholds, and boundary
-values, retaining source order and tie breaking. Index construction is included;
-source text creation is excluded. This measures lexical filtering only, with no
-embedding inference or answer-quality claim. Source/script fingerprints are
-recorded. Reproduce with `python benchmarks/benchmark_semantic_candidates.py`.
-
-The [actual local semantic-model validation](local-semantic-validation.json)
-uses Xenova/all-MiniLM-L6-v2 revision
-`751bff37182d3f1213fa05d7196b954e230abad9` (90,387,606-byte ONNX weights).
-The model declares all three inputs, including token-type IDs. Attention-mask
-mean pooling replaces the former first-token embedding, following the
-[upstream model instructions](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2).
-Three 384-dimensional reference cases agree within 2.8e-17 after normalization;
-single/batched vectors agree in this run. A synthetic repeated-context case
-saves 51 estimated tokens and retains the latest user message. This is local
-model execution and pooling validation, not answer-quality or throughput evidence.
-Two actual-model adversarial cases expose the limits of similarity alone:
-allowed/not-allowed messages score cosine 0.976, and differing `REV_7331` /
-`REV_7332` tickets score 0.990. The former rule deletes both changed messages.
-The current exact-evidence veto preserves both while retaining the identical
-context saving. Ordered digit-bearing tokens and negation occurrences must
-match; this is a conservative check for these failure modes, not a general
-semantic equivalence test.
-Model/tokenizer/source/script fingerprints and dependency versions are recorded.
-Use `benchmarks/validate_semantic_model.py` with the pinned resources to reproduce.
-
-The [full semantic comparison](local-semantic-results.json) uses the 17-trace
-suite, two strategies, and three repetitions (34 points / 102 trials). Both
-standard and semantic-enabled Legroom retain all declared checks and exact
-invariants, with identical summed output of 14,165 estimated tokens: the optional
-pass adds no savings on this corpus. This is stronger coverage than the synthetic
-51-token duplicate demonstration and does not justify changing the default.
-The [eligibility comparison](semantic-eligibility-comparison.json) records
-unchanged scalar outcomes while avoiding unnecessary loading: 51→6 actual model
-loads and 12→6 inference calls. The remaining run scores 15 embedding inputs,
-12 usable and 3 unusable, and makes no replacements. Resources are fingerprinted
-before/after, inference is probed explicitly, and per-pipeline loading remains
-inside trial timing. No controlled throughput or downstream answer-quality
-claim follows. Reproduce with `benchmarks/run_semantic_benchmark.py` and the
-same pinned resources used for pooling validation.
+10/17. The qualification rule also rejects duplicate fixture rows.
 
 The preceding 17-trace main-suite refresh introduced compact text omission markers:
 `[{n} sentences omitted]` removes the former approximation prefix while retaining
@@ -156,7 +104,7 @@ token per marker in the tested tokenizers, five summed output tokens for normal
 Legroom across the corpus (14,165→14,160). All 357 points retain their preceding
 task outcomes and invariant scores, and budget fit remains 3/17, 7/17, and 10/17.
 This is a small representation gain, not evidence of improved downstream answers.
-Separate source-fingerprinted semantic and ML runs retain their recorded scope.
+Separate source-fingerprinted ML runs retain their recorded scope.
 
 The 18th trace, `unicode_record_evidence`, covers 30 Japanese records with
 complete JSON-value round-trip checks. Direct Unicode serialization fixes ASCII
@@ -166,9 +114,7 @@ tool framing, and query-pinned records, compresses 1,240→740 and fits the 75%
 target. All prior 17 traces retain their token counts, task outcomes, and
 invariants. The new snapshot records 378 points / 1,134 trials. Arabic and
 accented/decomposed values have regression coverage; no normalization is applied.
-Unpaired-surrogate inputs remain unchanged. The semantic comparison stays frozen
-to [its original 17 traces](semantic-evidence-suite-v1.json); select that manifest
-explicitly when reproducing it.
+Unpaired-surrogate inputs remain unchanged.
 
 Table run-length decisions now measure the actual compact serialization rather
 than spaced JSON. A 30-row regression with alternating groups of three repeated
@@ -396,7 +342,7 @@ A critical bug was discovered and fixed in the compression pipeline: the `preser
 
 - **`_restore_read_results_no_risk()`** — Preserves fresh Read results but does NOT call `restore_policy`. Used for all phases **before** compression.
 - **`_preserve_phase_safe()`** — Used by the Compression phase. Only restores pre-phase content when compression didn't save tokens, preserving KV-cache alignment while still allowing compression.
-- **7 phases updated** (output_shaper, cache_aligner, json_canonicalization, sequential_normalization, cross_turn_dedup, semantic_dedup, kv_cache_optimization) to use `_restore_read_results_no_risk`
+- **6 phases updated** (output_shaper, cache_aligner, json_canonicalization, sequential_normalization, cross_turn_dedup, kv_cache_optimization) to use `_restore_read_results_no_risk`
 - **Thinking compactor kept as `preserve_reads`** (runs after compression, needs to restore protected system messages)
 
 ### Impact

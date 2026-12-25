@@ -46,7 +46,7 @@ class CompressConfig:
     # Fraction of plain-text sentences retained, before query-evidence protection.
     text_keep_ratio: float = 0.5
     # Adaptive can retain fewer predictable numbered records than the nominal ratio.
-    text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf"
+    text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf"
     # Opt-in ML token-retention compression (Kompress-v2-base) for plain-text
     # content. Lossy and requires `pip install legroom[ml]` plus the model
     # files (see README) — falls back to the sentence-ranking TextCompressor when
@@ -54,14 +54,6 @@ class CompressConfig:
     ml_compress_enabled: bool = False
     ml_model_path: str | None = None
     ml_tokenizer_path: str | None = None
-    # Embedding-based semantic cross-turn dedup — detects paraphrased/
-    # rephrased content across messages. Requires ONNX model files.
-    # Off by default (opt-in) to avoid model download overhead.
-    semantic_dedup_enabled: bool = False
-    semantic_dedup_threshold: float = 0.85
-    semantic_dedup_model_path: str | None = None
-    semantic_dedup_config_path: str | None = None
-    semantic_dedup_vocab_path: str | None = None
     # KV cache optimization — prefix deduplication across messages.
     # Finds common prefixes across messages and replaces later occurrences
     # with compact pointers, reducing *token count*. No external deps.

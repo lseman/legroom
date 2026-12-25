@@ -429,36 +429,6 @@ rows. A ratio of 1.0 with no sentence cap disables sentence selection.
 See the [local model comparison](../benchmarks/adaptive-replay.md) for the
 tested tasks, exact-answer grades and limitations.
 
-### Semantic selection for repetitive prose
-
-Install the optional dependencies with `pip install 'legroom[ml]'` and follow
-the [MiniLM setup and benchmark instructions](../benchmarks/prose-replay.md).
-Then configure sentence selection independently of cross-turn deduplication.
-
-```python
-config = CompressConfig(
-    text_selection_strategy="semantic",
-    semantic_dedup_model_path="models/minilm-l6-v2/model.onnx",
-    semantic_dedup_vocab_path="models/minilm-l6-v2/tokenizer.json",
-)
-result = compress(messages, config=config)
-```
-
-This experimental strategy compares similar sentences within one plain-text
-passage of up to 256 sentences. It considers simple ASCII prose with the same
-opening two words and substantial word overlap. A later sentence can be omitted
-only when its cosine similarity to a retained sentence reaches the greater of
-0.96 and `semantic_dedup_threshold`. Numbers, negation, selected time and
-constraint words, query matches, their immediate neighbors and recognized
-backward references receive additional protection. Distinct facts can still
-look similar, so preserve original records when every detail matters.
-
-This selector keeps unmatched sentences even above the normal keep ratio or
-sentence cap. A ratio of 1.0 with no cap bypasses selection. Missing model
-resources or unusable embeddings leave affected sentences in place. Other
-enabled pipeline transforms still apply. Session and tokenizer reuse avoids
-loading the same files on each call. Embedding caches stay instance-local.
-
 ### Redundancy-aware selection
 
 For experimental redundancy-aware text selection:
@@ -484,6 +454,13 @@ a downstream model-quality gain. A local warm 10,000-sentence measurement observ
 48.5 ms for TF-IDF and 54.3 ms for MMR. TF-IDF remains the default.
 
 ## Configuration and validation
+
+When upgrading from a build with semantic deduplication, remove
+`semantic_dedup_*` settings and imports of `SemanticDedup` or
+`SemanticDedupResult`. Replace `text_selection_strategy="semantic"` with
+`"tfidf"` or omit the option to use the default. The other supported selectors
+are `"mmr"` and `"adaptive"`. Exact cross-turn deduplication and ML token
+retention remain available independently.
 
 Budget targets, minimum budgets, and iteration limits must be positive integers;
 boolean, fractional, and nonfinite inputs are rejected at construction. Native

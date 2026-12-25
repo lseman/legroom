@@ -24,7 +24,6 @@ from typing import Literal
 from ..analysis.query_relevance import lexical_terms, query_evidence_indices
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
-from .semantic_dedup import SemanticDedup
 
 # ---------------------------------------------------------------------------
 # Sentence splitting — handles common English abbreviations and edge cases
@@ -395,8 +394,7 @@ class TextCompressor:
         keep_ratio: float = 0.5,
         min_sentences: int = 3,
         max_sentences: int | None = None,
-        selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
-        semantic_selector: SemanticDedup | None = None,
+        selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
     ) -> None:
         if not 0.0 < keep_ratio <= 1.0:
             raise ValueError("keep_ratio must be in (0, 1]")
@@ -406,12 +404,9 @@ class TextCompressor:
             not isinstance(max_sentences, int) or isinstance(max_sentences, bool) or max_sentences <= 0
         ):
             raise ValueError("max_sentences must be a positive integer or None")
-        if selection_strategy not in {"tfidf", "mmr", "adaptive", "semantic"}:
-            raise ValueError("selection_strategy must be tfidf, mmr, adaptive or semantic")
+        if selection_strategy not in {"tfidf", "mmr", "adaptive"}:
+            raise ValueError("selection_strategy must be tfidf, mmr or adaptive")
         self.selection_strategy = selection_strategy
-        self._semantic_selector = semantic_selector
-        if selection_strategy == "semantic" and semantic_selector is None:
-            self._semantic_selector = SemanticDedup()
         self.keep_ratio = keep_ratio
         self.min_sentences = min_sentences
         self.max_sentences = max_sentences
@@ -458,15 +453,7 @@ class TextCompressor:
             sentences, query_terms or set(), protected_sentences=protected_sentences,
         )
         adaptive = None
-        if self.selection_strategy == "semantic" and self._semantic_selector is not None:
-            # Keep unmatched sentences even when they exceed the nominal budget.
-            protected = relevant | {i - 1 for i in relevant} | {i + 1 for i in relevant}
-            for index, sentence in enumerate(sentences):
-                if _BACKWARD_REFERENCE.match(sentence):
-                    protected.update((index - 1, index))
-            omitted = self._semantic_selector.redundant_sentences(sentences, protected)
-            adaptive = set(range(n)) - omitted
-        elif self.selection_strategy == "adaptive":
+        if self.selection_strategy == "adaptive":
             adaptive = _adaptive_selection(sentences, relevant, k)
         keep_indices = adaptive if adaptive is not None else set(relevant)
         if adaptive is None and len(keep_indices) < k:

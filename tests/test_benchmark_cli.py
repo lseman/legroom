@@ -184,21 +184,3 @@ def test_external_compressor_cli_uses_same_grader_and_reports_unmet_budget(tmp_p
     assert configuration['command'] == [sys.executable, str(runner)]
     assert configuration['protocol'] == 'compressor_json_stdio_v1'
     assert bool(report['qualified_quality_token_frontier']) is (not drop_evidence and not budgeted)
-
-
-@pytest.mark.parametrize('options, diagnostic', [
-    ([], 'local semantic inference unavailable'),
-    (['--threshold', 'nan'], 'threshold must be finite'),
-    (['--threshold', '1.1'], 'threshold must be finite'),
-    (['--repeat', '0'], 'repeat must be positive'),
-])
-def test_semantic_benchmark_refuses_unmeasured_results(tmp_path, options, diagnostic):
-    project_root = Path(__file__).resolve().parents[1]
-    completed = subprocess.run([
-        sys.executable, 'benchmarks/run_semantic_benchmark.py', *options,
-        '--model-path', str(tmp_path / 'missing.onnx'),
-        '--tokenizer-path', str(tmp_path / 'missing-tokenizer.json'),
-    ], cwd=project_root, capture_output=True, text=True)
-    assert completed.returncode == 2
-    assert completed.stdout == ''
-    assert diagnostic in completed.stderr
