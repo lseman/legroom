@@ -146,3 +146,13 @@ def test_native_query_answer_comes_from_the_exact_archive_identifier():
     assert fixture.task['expected_answer'] == {'checksum': matches[0]}
     assert matches[0] not in fixture.messages[-1]['content']
     assert matches[0] not in fixture.task['question']
+
+
+def test_adaptive_replay_preserves_declared_evidence_and_reduces_numbered_histories():
+    suite = EvaluationSuite.load(MANIFEST)
+    report = suite.run(model="gpt-4o", repeat=1, strategy_names=("legroom", "legroom_adaptive"))
+    default = {p.fixture: p.tokens_after for p in report.points if p.strategy == "legroom"}
+    adaptive = {p.fixture: p.tokens_after for p in report.points if p.strategy == "legroom_adaptive"}
+    assert all(p.task_passed and p.invariant_score == 1 for p in report.points)
+    for fixture in ("plain_text_query", "contrastive_reference", "native_query_evidence"):
+        assert adaptive[fixture] < default[fixture]

@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ..runtime.stable_prefix import _prefix_length
+
 
 @dataclass(frozen=True)
 class CachedCompression:
@@ -74,24 +76,11 @@ class CompressionResultCache:
         that cache entries are partitioned by prefix. Two requests with
         the same tail but different prefixes get independent cache slots.
         """
-        import hashlib as _hashlib
-
-        prefix: list[dict[str, Any]] = []
-        tail: list[dict[str, Any]] = []
-        for msg in messages:
-            role = msg.get("role", "")
-            if role in ("system", "tool", "function"):
-                prefix.append(msg)
-            else:
-                tail.append(msg)
-
-        # Fallback: if no prefix messages exist, use the first message
-        if not prefix and messages:
-            prefix = [messages[0]]
-            tail = list(messages[1:])
+        end = _prefix_length(messages)
+        prefix, tail = messages[:end], messages[end:]
 
         prefix_hash = (
-            "sp:" + _hashlib.sha256(
+            "sp:" + hashlib.sha256(
                 json.dumps(
                     [model, *prefix],
                     ensure_ascii=False,

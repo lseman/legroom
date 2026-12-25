@@ -48,8 +48,8 @@ from ..analysis.tokenizer import count_tokens_messages
 from ..compressors.kv_cache_fingerprinter import KVCacheFingerprinter
 from ..runtime.stable_prefix import (
     StablePrefixCache,
-    _is_stable_message,
     _prefix_key,
+    _prefix_length,
 )
 
 
@@ -207,36 +207,11 @@ class PrefixKVCache:
         Returns:
             PrefixKVResult with compressed prefix, tail, and delta.
         """
-        # Track cache hit/miss
-        cache_hit = False
-
-        # Get or compute the compressed prefix
-        entry = self._stable_prefix_cache.get(
-            _prefix_key(messages, model)
+        end = _prefix_length(messages)
+        tail_messages = messages[end:]
+        prefix_messages, prefix_tokens, cache_hit = self._stable_prefix_cache.resolve_prefix(
+            messages[:end], model, compress_fn
         )
-        if entry is not None:
-            # Cache hit
-            cache_hit = True
-            prefix_messages = entry.prefix_messages
-            tail_messages = [
-                msg for msg in messages if not _is_stable_message(msg)
-            ]
-        else:
-            # Cache miss — compute the prefix
-            prefix_messages = [
-                msg for msg in messages if _is_stable_message(msg)
-            ]
-            if not prefix_messages:
-                prefix_messages = messages[:1]
-            prefix_compressed = compress_fn(prefix_messages, model)
-            self._stable_prefix_cache.put(
-                _prefix_key(messages, model),
-                prefix_compressed,
-            )
-            prefix_messages = prefix_compressed
-            tail_messages = [
-                msg for msg in messages if not _is_stable_message(msg)
-            ]
 
         # Compute the delta encoding
         delta = self._compute_delta(self._previous_tail, tail_messages)
@@ -248,7 +223,6 @@ class PrefixKVCache:
         )
 
         # Compute token counts
-        prefix_tokens = count_tokens_messages(prefix_messages, model)
         tail_tokens = count_tokens_messages(tail_messages, model)
 
         return PrefixKVResult(
@@ -415,23 +389,10 @@ class PrefixKVCache:
         Returns:
             Tuple of (compressed prefix messages, prefix token count).
         """
-        key = _prefix_key(messages, model)
-        entry = self._stable_prefix_cache.get(key)
-        if entry is not None:
-            return entry.prefix_messages, entry.prefix_tokens
-
-        # Cache miss — compute the prefix by compressing only the prefix messages
-        prefix_messages = [msg for msg in messages if _is_stable_message(msg)]
-        if not prefix_messages:
-            prefix_messages = messages[:1]
-
-        prefix_compressed = compress_fn(prefix_messages, model)
-        prefix_tokens = count_tokens_messages(prefix_compressed, model)
-
-        # Cache the result
-        self._stable_prefix_cache.put(key, prefix_compressed)
-
-        return prefix_compressed, prefix_tokens
+        prefix, tokens, _ = self._stable_prefix_cache.resolve_prefix(
+            messages[:_prefix_length(messages)], model, compress_fn
+        )
+        return prefix, tokens
 
     def get_delta(
         self,
@@ -453,7 +414,8 @@ class PrefixKVCache:
             previous tail is available.
         """
         # Extract the tail (non-stable messages)
-        tail = [msg for msg in messages if not _is_stable_message(msg)]
+        end = _prefix_length(messages)
+        tail = messages[end:]
 
         # No previous tail available — return None
         if not self._previous_tail:
@@ -467,10 +429,7 @@ class PrefixKVCache:
         self._previous_tail = list(tail)
 
         # Compute prefix fingerprint
-        prefix_messages = [msg for msg in messages if _is_stable_message(msg)]
-        if not prefix_messages:
-            prefix_messages = messages[:1]
-
+        prefix_messages = messages[:end]
         prefix_fingerprint = self._compute_prefix_fingerprint(
             prefix_messages, model
         )

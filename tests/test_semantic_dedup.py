@@ -879,3 +879,85 @@ def test_semantic_dedup_does_not_load_resources_without_two_eligible_messages(mo
     assert result.messages == messages
     assert result.dedup_count == result.tokens_saved == 0
     assert not dedup.is_available
+
+
+def test_prose_omits_only_neighbors_of_retained_anchors(monkeypatch):
+    from legroom.compressors import semantic_dedup as semantic
+
+    selector = semantic.SemanticDedup()
+    monkeypatch.setattr(selector, "_ensure_loaded", lambda: True)
+    sentences = [
+        f"The team {verb} the routine review of the release checklist."
+        for verb in ("completed", "finished", "concluded")
+    ]
+    # A is close to B, B to C, but A is too far from C.
+    vectors = [[1.0, 0.0], [0.98, 0.2], [0.92, 0.4]]
+    monkeypatch.setattr(semantic, "_embed_batch", lambda *args: vectors)
+    assert selector.redundant_sentences(sentences, set()) == {1}
+
+
+def test_prose_avoids_inference_for_constraints_and_large_inputs(monkeypatch):
+    from legroom.compressors.semantic_dedup import SemanticDedup
+
+    selector = SemanticDedup()
+    monkeypatch.setattr(selector, "_ensure_loaded", lambda: pytest.fail("unexpected model load"))
+    normal = "The team completed the routine review of the release checklist."
+    for phrase in ("never", "must", "yesterday", "only", "has not", "in Paris", "at 13:00"):
+        changed = normal.replace("completed", f"{phrase} completed")
+        assert selector.redundant_sentences([normal, changed], set()) == set()
+    assert selector.redundant_sentences([normal] * 257, set()) == set()
+    assert selector.redundant_sentences([normal, normal], {1}) == set()
+
+
+def test_semantic_prose_keeps_query_context_and_unknown_embeddings(monkeypatch):
+    from legroom.compressors import semantic_dedup as semantic
+    from legroom.compressors.text_compressor import TextCompressor
+
+    selector = semantic.SemanticDedup()
+    monkeypatch.setattr(selector, "_ensure_loaded", lambda: True)
+    rows = [
+        f"The team {verb} the routine review of the release checklist."
+        for verb in ("completed", "finished", "concluded", "reviewed", "scheduled", "closed")
+    ]
+    rows.insert(4, "The waiver is held by the release manager.")
+    rows.append("It requires separate approval from the board.")
+
+    def embed(texts, *_):
+        assert texts == rows[:3]
+        return [[1.0], [1.0], None]
+
+    monkeypatch.setattr(semantic, "_embed_batch", embed)
+    output = TextCompressor(selection_strategy="semantic", semantic_selector=selector).compress(
+        "\n".join(rows), query_terms={"waiver"}
+    )
+    assert rows[1] not in output.compressed
+    assert all(row in output.compressed for i, row in enumerate(rows) if i != 1)
+
+
+def test_semantic_prose_missing_model_preserves_text(tmp_path):
+    content = "The team completed the routine review of the release checklist.\n" * 12
+    messages = [{"role": "assistant", "content": content}]
+    config = CompressConfig(
+        text_selection_strategy="semantic", protect_recent=0,
+        semantic_dedup_model_path=str(tmp_path / "missing.onnx"),
+    )
+    assert compress(messages, config=config).messages == messages
+
+
+def test_semantic_model_session_reused_until_file_changes(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from legroom.compressors import semantic_dedup as semantic
+
+    fake = SimpleNamespace(InferenceSession=lambda *args, **kwargs: object())
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    artifact = tmp_path / "model.onnx"
+    artifact.write_bytes(b"one")
+    try:
+        first = semantic._load_onnx_session(str(artifact))
+        assert first is not None and semantic._load_onnx_session(str(artifact)) is first
+        artifact.write_bytes(b"replacement")
+        assert semantic._load_onnx_session(str(artifact)) is not first
+    finally:
+        semantic._shared_session.cache_clear()

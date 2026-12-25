@@ -688,6 +688,13 @@
   ],
   "strategies": [
     {
+      "name": "legroom_adaptive",
+      "base": "legroom",
+      "config": {
+        "text_selection_strategy": "adaptive"
+      }
+    },
+    {
       "name": "legroom_no_read_lifecycle",
       "base": "legroom",
       "config": {

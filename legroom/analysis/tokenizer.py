@@ -218,6 +218,9 @@ def count_tokens_messages(
     resolved_protocol = _detect_protocol(messages) if protocol == "auto" else protocol
     framing_per_message = 3 if resolved_protocol in {"openai_chat", "openai_responses"} else 0
     total = 3 if framing_per_message and messages else 0
+    # Reuse short, repeated provider fields within this request only.
+    role_counts: dict[str, int] = {}
+    block_counts: dict[str, int] = {}
     for msg in messages:
         total += framing_per_message
         if (resolved_protocol == "openai_responses" and isinstance(msg.get("type"), str)
@@ -228,7 +231,12 @@ def count_tokens_messages(
             continue
         role = msg.get("role")
         if isinstance(role, str) and resolved_protocol != "content_only":
-            total += count_tokens(role, model)
+            if type(role) is str and len(role) < 50:
+                if role not in role_counts:
+                    role_counts[role] = count_tokens(role, model)
+                total += role_counts[role]
+            else:
+                total += count_tokens(role, model)
         content = msg.get("content", "")
         if isinstance(content, str):
             total += count_tokens(content, model)
@@ -236,8 +244,22 @@ def count_tokens_messages(
             for block in content:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     total += count_tokens(block["text"], model)
+                    if resolved_protocol == "content_only":
+                        continue
+                    block_type = block.get("type")
+                    if (
+                        type(block) is dict
+                        and len(block) == 2
+                        and type(block_type) is str
+                        and len(block_type) < 50
+                    ):
+                        if block_type not in block_counts:
+                            encoded = json.dumps({"type": block_type}, separators=(",", ":"))
+                            block_counts[block_type] = count_tokens(encoded, model)
+                        total += block_counts[block_type]
+                        continue
                     remainder = {key: value for key, value in block.items() if key != "text"}
-                    if remainder and resolved_protocol != "content_only":
+                    if remainder:
                         total += count_tokens(
                             json.dumps(remainder, sort_keys=True, separators=(",", ":")), model
                         )

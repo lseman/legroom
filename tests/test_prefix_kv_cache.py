@@ -434,3 +434,46 @@ class TestKVCacheFingerprinting:
         ]
         result = fp.find_similar(target, candidates, threshold=0.9)
         assert result is None
+
+
+@pytest.mark.parametrize("has_prefix", [False, True])
+def test_contiguous_prefix_boundary_across_caches(has_prefix):
+    from legroom.proxy.compression_cache import CompressionResultCache
+
+    prefix = [{"role": "system", "content": "initial"}] if has_prefix else []
+    tail = [
+        {"role": "user", "content": "question"},
+        {"role": "tool", "tool_call_id": "id", "content": "result"},
+        {"role": "system", "content": "later"},
+    ]
+    messages = prefix + tail
+    stable = StablePrefixCache()
+    kv = PrefixKVCache()
+    compress_fn = MagicMock(side_effect=lambda items, model: items)
+    for _ in range(2):
+        assert stable.get_or_compute(messages, "gpt-4o", compress_fn) == (prefix, tail)
+        result = kv.get_or_compute(messages, "gpt-4o", compress_fn)
+        assert result.prefix_messages == prefix
+        assert result.tail_messages == tail
+        assert CompressionResultCache._extract_tail(messages, "gpt-4o")[1] == tail
+    assert compress_fn.call_count == (2 if has_prefix else 0)
+
+
+def test_prefix_snapshot_isolated_and_counted_once_for_requested_model(monkeypatch):
+    from legroom.runtime import stable_prefix
+
+    calls = []
+
+    def count(items, model):
+        calls.append(model)
+        return 42
+
+    monkeypatch.setattr(stable_prefix, "count_tokens_messages", count)
+    cache = PrefixKVCache()
+    messages = [{"role": "system", "content": [{"type": "text", "text": "original"}]}]
+    for _ in range(3):
+        prefix, tokens = cache.get_or_compute_prefix(messages, "gpt-4", lambda items, model: items)
+        assert tokens == 42
+        assert prefix == messages
+        prefix[0]["content"][0]["text"] = "mutated"
+    assert calls == ["gpt-4"]

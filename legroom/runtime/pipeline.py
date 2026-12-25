@@ -8,9 +8,10 @@ import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict
+from itertools import batched
 from threading import RLock
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
@@ -36,11 +37,10 @@ from ..compressors.text_compressor import _protected_sentence_indices, _split_se
 from ..compressors.tool_schema_compressor import ToolSchemaCompressor
 from ..output.shaper import OutputShaper
 from .config import CompressConfig, CompressResult
-from .phases import CallablePhase, Messages, PhaseContext, PhaseProposal, PhaseRunner
+from .phases import CallablePhase, Messages, PhaseContext, PhaseProposal, PhaseRunner, _same_value
 from .prefix_kv_cache import PrefixKVCache, PrefixKVResult
 from .risk_policy import RiskAssessment, RiskPolicy
-from .stable_prefix import StablePrefixCache
-from .stable_prefix import _is_stable_message as _spc_is_stable
+from .stable_prefix import StablePrefixCache, _prefix_length
 from .stable_prefix import _prefix_key as _spc_prefix_key
 
 logger = logging.getLogger(__name__)
@@ -238,9 +238,11 @@ class CompressPhase:
         calibration_decay_factor: float = 0.95,
         calibration_output_path: str | None = None,
         text_keep_ratio: float = 0.5,
-        text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
+        text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
+        semantic_selector: SemanticDedup | None = None,
     ) -> None:
         self._router = ContentRouter(
+            semantic_selector=semantic_selector,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -284,14 +286,16 @@ class CompressPhase:
             rewritten = self._compress_single(
                 {"role": "tool", "content": msg["output"]}, query_terms, model, protected_sentences,
             )
+            if rewritten["content"] == msg["output"]:
+                return msg
             return {**msg, "output": rewritten["content"]}
         if "content" not in msg:
             return msg
         content = msg.get("content", "")
         if isinstance(content, list):
-            blocks: list[Any] = []
+            replacements: list[Any] | None = None
             preceding_context = False
-            for block in content:
+            for index, block in enumerate(content):
                 if (isinstance(block, dict) and isinstance(block.get("type"), str)
                         and block["type"] in {"text", "input_text", "output_text"}
                         and isinstance(block.get("text"), str) and set(block) <= {"type", "text"}):
@@ -312,11 +316,13 @@ class CompressPhase:
                     text = rewritten["content"]
                     if any(sentence not in text for sentence in protected):
                         text = block["text"]
-                    blocks.append({**block, "text": text})
+                    if text != block["text"]:
+                        if replacements is None:
+                            replacements = list(content)
+                        replacements[index] = {**block, "text": text}
                 else:
                     preceding_context = False
-                    blocks.append(block)
-            return {**msg, "content": blocks}
+            return msg if replacements is None else {**msg, "content": replacements}
         if isinstance(content, str) and content.strip():
             # Check compression cache (before lossless, on raw content).
             # Skipped under query-aware compression — see ContentRouter.compress.
@@ -388,7 +394,7 @@ class CompressPhase:
                     success=True,
                     quality_score=None,  # No downstream quality observation is available here.
                 )
-        return {**msg, "content": content}
+        return msg if content is msg["content"] else {**msg, "content": content}
 
     def apply(
         self, messages: Messages, config: CompressConfig, model: str = "gpt-4o",
@@ -411,14 +417,27 @@ class CompressPhase:
             for index in eligible:
                 result[index] = self._compress_single(messages[index], query_terms, model)
             return result
+        # Amortize scheduling and future allocation for cheap local work.
+        # Keep model requests independent so a slow call cannot stall a batch.
+        batch_size = 1 if self._model_enabled else max(1, len(eligible) // (4 * self._max_workers))
+
+        def process(indices: tuple[int, ...]) -> list[tuple[int, dict[str, Any]]]:
+            return [
+                (index, self._compress_single(messages[index], query_terms, model))
+                for index in indices
+            ]
+
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-            futures = {
-                executor.submit(self._compress_single, messages[index], query_terms, model): index
-                for index in eligible
-            }
-            for future in as_completed(futures):
-                result[futures[future]] = future.result()
+            for batch in executor.map(process, batched(eligible, batch_size)):
+                for index, rewritten in batch:
+                    result[index] = rewritten
         return result
+
+
+# Overrides may mutate their inputs, so only the original implementation can
+# share the previous phase's snapshot.
+_BUILTIN_APPLY = CompressPhase.apply
+_BUILTIN_COMPRESS_SINGLE = CompressPhase._compress_single
 
 
 _THINKING_PATTERN = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
@@ -491,7 +510,7 @@ class TransformPipeline:
         stable_prefix_cache_enabled: bool = False,
         stable_prefix_cache_maxsize: int = 64,
         text_keep_ratio: float = 0.5,
-        text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
+        text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
         *,
         shared_prefix_cache: StablePrefixCache | None = None,
     ) -> None:
@@ -511,7 +530,14 @@ class TransformPipeline:
         self._stable_prefix_cache = shared_prefix_cache
         if stable_prefix_cache_enabled and self._stable_prefix_cache is None:
             self._stable_prefix_cache = StablePrefixCache(maxsize=stable_prefix_cache_maxsize)
+        selector = None
+        if text_selection_strategy == "semantic":
+            selector = SemanticDedup(
+                model_path=semantic_dedup_model_path, vocab_path=semantic_dedup_vocab_path,
+                threshold=semantic_dedup_threshold,
+            )
         self.compressor = CompressPhase(
+            semantic_selector=selector,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -616,13 +642,21 @@ class TransformPipeline:
         current_messages = list(messages)
 
         # Reuse the compressed prefix verbatim so llama.cpp can match its KV cache.
+        current_tokens = tokens_before
         prefix_cached = False
         prefix_kv_result: PrefixKVResult | None = None
         if self._stable_prefix_cache is not None and not disabled_phases:
-            prefix_entry = self._stable_prefix_cache.get(_spc_prefix_key(current_messages, model))
+            end = _prefix_length(current_messages)
+            prefix_entry = (
+                self._stable_prefix_cache.get(_spc_prefix_key(current_messages, model))
+                if end else None
+            )
             if prefix_entry is not None:
-                tail = [msg for msg in current_messages if not _spc_is_stable(msg)]
+                tail = current_messages[end:]
+                unchanged = _same_value(current_messages[:end], prefix_entry.prefix_messages)
                 current_messages = [*prefix_entry.prefix_messages, *tail]
+                if not unchanged:
+                    current_tokens = count_tokens_messages(current_messages, model)
                 prefix_cached = True
                 applied.append("prefix_cache_hit")
 
@@ -635,10 +669,8 @@ class TransformPipeline:
                     len(tail),
                 )
 
-        current_tokens = (
-            count_tokens_messages(current_messages, model) if prefix_cached else tokens_before
-        )
         runner = PhaseRunner(strict=self.strict)
+        owns_snapshot = False
         protected_spans = risk_assessment.protected_spans
 
         def run_phase(
@@ -651,8 +683,9 @@ class TransformPipeline:
             allow_inflation: bool = False,
             preserve_message_count: bool = True,
             applicable: Callable[[Messages], bool] | None = None,
+            copy_on_write: bool = False,
         ) -> None:
-            nonlocal current_messages, current_tokens
+            nonlocal current_messages, current_tokens, owns_snapshot
             transform_name = transform_name or name
             if transform_name.lower() in disabled_phases:
                 applicable = None
@@ -674,6 +707,7 @@ class TransformPipeline:
                 PhaseContext(model=model, protected_spans=protected_spans),
                 current_tokens,
                 applicable=applicable,
+                copy_on_write=copy_on_write and owns_snapshot,
             )
             reports.append(asdict(outcome.report))
             pipeline_warnings.extend(outcome.warnings)
@@ -681,6 +715,10 @@ class TransformPipeline:
                 applied.append(transform_name)
             elif outcome.report.status == "failed":
                 logger.warning("%s failed: %s", name, outcome.report.error)
+            # A failed, rejected or inapplicable first phase can leave the
+            # pipeline pointing at caller-owned nested objects.
+            if outcome.messages is not current_messages:
+                owns_snapshot = True
             current_messages = outcome.messages
             current_tokens = outcome.report.tokens_after
 
@@ -842,6 +880,11 @@ class TransformPipeline:
         )
 
         if self.compress_enabled:
+            builtin = (
+                type(self.compressor) is CompressPhase
+                and getattr(self.compressor.apply, "__func__", None) is _BUILTIN_APPLY
+                and getattr(self.compressor._compress_single, "__func__", None) is _BUILTIN_COMPRESS_SINGLE
+            )
 
             def compress_content(value: Messages) -> Messages:
                 protected = set(risk_assessment.protected_indices)
@@ -859,9 +902,15 @@ class TransformPipeline:
                     value, config, model=model, protected_indices=protected
                 )
                 output = _restore_read_results(output, fresh_read_snapshots)
+                # The built-in compressor never visits protected indices.
+                if builtin:
+                    return output
                 return risk_policy.restore(current_messages, output, risk_assessment)
 
-            run_phase("Compression", compress_content, transform_name="compress", confidence=0.85)
+            run_phase(
+                "Compression", compress_content, transform_name="compress", confidence=0.85,
+                copy_on_write=builtin,
+            )
 
         if self.thinking_compact_enabled:
             run_phase(
@@ -912,7 +961,7 @@ class TransformPipeline:
                 blocks = [DedupBlock(i, msg.get("content", "")) for i, msg in enumerate(value)]
                 deduped = dedup_blocks(blocks, model=model, protected_indices=final_protected)
                 for i, block in enumerate(deduped):
-                    if i < len(value) and isinstance(value[i].get("content"), str):
+                    if block is not blocks[i] and isinstance(value[i].get("content"), str):
                         output[i] = {**value[i], "content": block.content}
                 return _restore_read_results(output, fresh_read_snapshots)
 
@@ -920,6 +969,7 @@ class TransformPipeline:
                 "cross_turn_dedup",
                 applicable=None if fresh_read_snapshots else _has_duplicate_text,
                 transform=cross_turn,
+                copy_on_write=True,
                 reversible=True,
             )
 
@@ -946,12 +996,12 @@ class TransformPipeline:
             )
 
         if self._stable_prefix_cache is not None and not prefix_cached and not disabled_phases:
-            compressed_prefix = [msg for msg in current_messages if _spc_is_stable(msg)]
+            compressed_prefix = current_messages[:_prefix_length(current_messages)]
             if compressed_prefix:
                 self._stable_prefix_cache.put(
                     _spc_prefix_key(current_messages, model),
                     compressed_prefix,
-                    [],  # tail is empty on first pass since we compressed everything
+                    model=model,
                 )
 
         if self._stable_prefix_cache is not None:

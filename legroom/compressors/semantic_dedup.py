@@ -25,6 +25,8 @@ import logging
 import math
 import re
 from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
 from threading import RLock
 from typing import Any, ClassVar, NotRequired, Protocol, TypedDict
 
@@ -51,16 +53,28 @@ _EMBED_CACHE_MAX = 512
 _EMBED_BATCH_MAX = 32
 
 
+_RESOURCE_LOCK = RLock()
+
+
+def _artifact_key(filename: str) -> tuple[str, tuple[int, int, int]]:
+    path = Path(filename).resolve(strict=True)
+    stat = path.stat()
+    return str(path), (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=1)
+def _shared_session(path: str, revision: tuple[int, int, int]):
+    """Retain one CPU session across pipelines without sharing user embeddings."""
+    import onnxruntime as ort
+
+    return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+
 def _load_onnx_session(model_path: str):
     """Lazy-load the ONNX embedding session."""
     try:
-        import onnxruntime as ort
-
-        session = ort.InferenceSession(
-            model_path,
-            providers=["CPUExecutionProvider"],
-        )
-        return session
+        with _RESOURCE_LOCK:
+            return _shared_session(*_artifact_key(model_path))
     except Exception:  # noqa: BLE001 — ONNX runtime raises custom exception types
         return None
 
@@ -76,14 +90,30 @@ class _Tokenizer(Protocol):
     def encode(self, text: str, add_special_tokens: bool = True) -> _EncodedInput: ...
 
 
+def _untruncated_runtime(tokenizer: Any) -> Any:
+    """Support both the legacy runtime and the tokenizers 1.x definition."""
+    if hasattr(tokenizer, "encode"):
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        return tokenizer
+    tokenizer.truncation = None
+    tokenizer.padding = None
+    return tokenizer.compile()
+
+
 class _HuggingFaceTokenizer:
     """Adapt tokenizers.Tokenizer to Legroom's small embedding interface."""
 
     def __init__(self, vocab_path: str) -> None:
         from tokenizers import Tokenizer
 
-        self._tokenizer = Tokenizer.from_file(vocab_path)
-        model_config = json.loads(self._tokenizer.to_str())["model"]
+        definition = Tokenizer.from_file(vocab_path)
+        config = json.loads(definition.to_str())
+        model_config = config["model"]
+        self._max_length = (config.get("truncation") or {}).get("max_length")
+        # Overflow lists are missing or empty in some tokenizer releases.
+        # Encode complete input and check its length before batch padding.
+        self._tokenizer = _untruncated_runtime(definition)
         unknown_token = model_config.get("unk_token")
         self._unknown_token_id = (
             self._tokenizer.token_to_id(unknown_token) if isinstance(unknown_token, str)
@@ -92,19 +122,26 @@ class _HuggingFaceTokenizer:
 
     def encode(self, text: str, add_special_tokens: bool = True) -> _EncodedInput:
         encoded = self._tokenizer.encode(text, add_special_tokens=add_special_tokens)
+        truncated = self._max_length is not None and len(encoded.ids) > self._max_length
         return {
             "input_ids": list(encoded.ids),
             "attention_mask": list(encoded.attention_mask),
-            "truncated": bool(encoded.overflowing),
+            "truncated": truncated,
             "unknown_tokens": encoded.ids.count(self._unknown_token_id)
             if self._unknown_token_id is not None else 0,
         }
 
 
+@lru_cache(maxsize=1)
+def _shared_tokenizer(path: str, revision: tuple[int, int, int]) -> _Tokenizer:
+    return _HuggingFaceTokenizer(path)
+
+
 def _load_tokenizer(vocab_path: str) -> _Tokenizer | None:
     """Load a tokenizer behind the uniform embedding-tokenizer interface."""
     try:
-        return _HuggingFaceTokenizer(vocab_path)
+        with _RESOURCE_LOCK:
+            return _shared_tokenizer(*_artifact_key(vocab_path))
     except Exception:  # noqa: BLE001
         # Fallback: naive word-piece tokenizer
         return None
@@ -186,6 +223,27 @@ def _semantic_evidence(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     numeric = tuple(token for token in text.split() if any(char.isdigit() for char in token))
     negation = tuple(match.group().casefold().replace("\u2019", "'") for match in _NEGATION_RE.finditer(text))
     return numeric, negation
+
+
+# Sentence removal is more destructive than replacing a message with a pointer.
+# Limit inference to plain English prose without obvious factual constraints.
+_SENTENCE_CONSTRAINT = re.compile(
+    r"\b(?:must|shall|should|only|except|unless|however|but|instead|requires?|"
+    r"required|forbidden|prohibited|denied|failed|failure|before|after|until|"
+    r"today|yesterday|tomorrow|earlier|later|now|previously|still|currently|"
+    r"always|all|none|every|if|may|might|can|could|would|cannot|pending)\b",
+    re.IGNORECASE,
+)
+
+
+def _sentence_terms(text: str) -> set[str]:
+    if (len(text) > 512 or not text.isascii() or not re.fullmatch(r"[A-Za-z ,'-]+[.]", text)
+            or _NEGATION_RE.search(text) or _SENTENCE_CONSTRAINT.search(text)):
+        return set()
+    words = text.split()
+    if len(words) < 7 or any(c.isupper() for c in text[1:]):
+        return set()
+    return set(text.lower().rstrip(".").split())
 
 
 class _LexicalIndex:
@@ -566,6 +624,46 @@ class SemanticDedup:
 
         self._load_error = f"Could not load model from {self._model_path}"
         return False
+
+    def redundant_sentences(self, sentences: list[str], protected: set[int]) -> set[int]:
+        """Find near repeats of retained anchors within one bounded prose passage."""
+        if len(sentences) > 256:
+            return set()
+        candidates: dict[int, list[int]] = {}
+        index = _LexicalIndex()
+        for i, sentence in enumerate(sentences):
+            words = _sentence_terms(sentence)
+            if not words or i in protected:
+                continue
+            # A shared vocabulary screens out unrelated passages before inference.
+            matches = [
+                j for j in index.candidates(words, 0.7)
+                if sentences[j].split()[:2] == sentence.split()[:2]
+            ]
+            if matches:
+                candidates[i] = matches
+            index.add(i, words)
+        if not candidates or not self._ensure_loaded():
+            return set()
+        positions = sorted(set(candidates).union(*candidates.values()))
+        with self._embedding_lock:
+            vectors = _embed_batch(
+                [sentences[i] for i in positions], self._session, self._tokenizer, self._embedding_cache
+            )
+        embeddings = dict(zip(positions, vectors, strict=True))
+        omitted: set[int] = set()
+        for i, matches in candidates.items():
+            vector = embeddings[i]
+            if vector is None:
+                continue
+            for anchor in matches:
+                prior = embeddings[anchor]
+                if anchor in omitted or prior is None:
+                    continue
+                if _cosine_similarity(vector, prior) >= max(0.96, self._threshold):
+                    omitted.add(i)
+                    break
+        return omitted
 
     def dedup(
         self,

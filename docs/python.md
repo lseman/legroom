@@ -403,6 +403,64 @@ one/two-character ASCII identifiers such as `"7"` and `` `x` ``. Ordinary lowerc
 stopwords (`us`, `in`, `is`) remain filtered. Matching remains caseless and uses
 complete Latin identifiers rather than arbitrary substrings.
 
+### Adaptive selection for numbered records
+
+For targeted lookups in repetitive text, opt in with the following configuration.
+
+```python
+config = CompressConfig(text_selection_strategy="adaptive")
+result = compress(messages, config=config)
+```
+
+When at least 12 sentences contain a run of numbered records and the query
+matches evidence in the document, Legroom checks adjacent sentences. It can
+omit a middle record when the same decimal fields advance by one on both
+sides and every other character stays identical. The selection keeps run
+boundaries, irregular records, protected evidence and its immediate neighbors.
+Omission markers show where records were removed.
+
+Adaptive selection can retain fewer sentences than `text_keep_ratio` requests.
+It falls back to TF-IDF when no evidence matches or the proposed selection
+would retain at least the normal sentence budget. That fallback uses ordinary
+ranking and can omit irregular records. Use the default strategy or preserve
+the source when later questions may require individual values from omitted
+rows. A ratio of 1.0 with no sentence cap disables sentence selection.
+
+See the [local model comparison](../benchmarks/adaptive-replay.md) for the
+tested tasks, exact-answer grades and limitations.
+
+### Semantic selection for repetitive prose
+
+Install the optional dependencies with `pip install 'legroom[ml]'` and follow
+the [MiniLM setup and benchmark instructions](../benchmarks/prose-replay.md).
+Then configure sentence selection independently of cross-turn deduplication.
+
+```python
+config = CompressConfig(
+    text_selection_strategy="semantic",
+    semantic_dedup_model_path="models/minilm-l6-v2/model.onnx",
+    semantic_dedup_vocab_path="models/minilm-l6-v2/tokenizer.json",
+)
+result = compress(messages, config=config)
+```
+
+This experimental strategy compares similar sentences within one plain-text
+passage of up to 256 sentences. It considers simple ASCII prose with the same
+opening two words and substantial word overlap. A later sentence can be omitted
+only when its cosine similarity to a retained sentence reaches the greater of
+0.96 and `semantic_dedup_threshold`. Numbers, negation, selected time and
+constraint words, query matches, their immediate neighbors and recognized
+backward references receive additional protection. Distinct facts can still
+look similar, so preserve original records when every detail matters.
+
+This selector keeps unmatched sentences even above the normal keep ratio or
+sentence cap. A ratio of 1.0 with no cap bypasses selection. Missing model
+resources or unusable embeddings leave affected sentences in place. Other
+enabled pipeline transforms still apply. Session and tokenizer reuse avoids
+loading the same files on each call. Embedding caches stay instance-local.
+
+### Redundancy-aware selection
+
 For experimental redundancy-aware text selection:
 
 ```python

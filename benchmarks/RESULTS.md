@@ -1,5 +1,9 @@
 # Current offline benchmark evidence
 
+See the separate [adaptive selection comparison](adaptive-replay.md) for the
+newer paired local model replay and 19-trace results. The [semantic prose
+comparison](prose-replay.md) covers three additional paraphrase tasks.
+
 The current 19-trace suite includes a llama.cpp pipeline strategy and literal-value
 coverage. Normal Legroom, MMR, and `legroom_llama` pass every declared retention
 and structure check on every trial, with invariant score 1. These are offline

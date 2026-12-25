@@ -573,3 +573,43 @@ def test_discourse_word_without_backward_reference_does_not_extend_protection():
 
     sentences = ['Zephyr is enabled.', 'However, Orion runs independently.', 'Its configuration differs.']
     assert _protected_sentence_indices(sentences, {'zephyr'}) == {0}
+
+
+def test_adaptive_keeps_neighbors_exceptions_and_discontinuities():
+    rows = [
+        f"Station sensor_{i:03} reports normal status with reading {100 + i}."
+        for i in range(60)
+    ]
+    rows[12] = "Station sensor_012 reports normal status with reading 999."
+    rows[44] = "Station sensor_044 requires manual review before restart."
+    source = "\n".join(rows)
+    query = {"sensor_029"}
+    result = TextCompressor(selection_strategy="adaptive").compress(source, query_terms=query)
+    baseline = TextCompressor().compress(source, query_terms=query)
+    assert result.compressed_token_count < baseline.compressed_token_count
+    retained = result.compressed.splitlines()
+    for index in (0, 11, 12, 13, 28, 29, 30, 43, 44, 45, 59):
+        assert rows[index] in retained
+    assert rows[20] not in retained
+    assert "sentences omitted]" in result.compressed
+
+
+def test_adaptive_falls_back_without_evidence_or_predictable_runs():
+    numbered = "\n".join(f"Checkpoint row_{i} is awaiting approval." for i in range(50))
+    irregular = "\n".join(f"Checkpoint row_{i * i} is awaiting approval." for i in range(50))
+    for source, query in (
+        (numbered, set()), (numbered, {"missing"}), (numbered, {"approval"}),
+        (irregular, {"row_25"}), ("\n".join(numbered.splitlines()[:10]), {"row_4"}),
+    ):
+        expected = TextCompressor().compress(source, query_terms=query)
+        result = TextCompressor(selection_strategy="adaptive").compress(source, query_terms=query)
+        assert result.compressed == expected.compressed
+
+
+def test_adaptive_handles_large_digit_strings_and_noop_ratio():
+    digits = "9" * 5000
+    source = "\n".join(f"Report entry_{i} confirms status {digits}{i}." for i in range(15))
+    result = TextCompressor(selection_strategy="adaptive").compress(source, query_terms={"entry_6"})
+    assert "Report entry_6 " in result.compressed
+    noop = TextCompressor(selection_strategy="adaptive", keep_ratio=1.0)
+    assert noop.compress(source, query_terms={"entry_6"}).compressed == source

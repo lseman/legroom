@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from math import copysign
 from typing import Any, Literal
 
-from ..analysis.tokenizer import count_tokens_messages
+from ..analysis.tokenizer import _detect_protocol, count_tokens_messages
 
 type Messages = list[dict[str, Any]]
 type PhaseStatus = Literal["applied", "skipped", "rejected", "failed"]
@@ -81,9 +81,17 @@ def _same_value(left: Any, right: Any) -> bool:
     if isinstance(left, float) and left == 0 and right == 0:
         return copysign(1.0, left) == copysign(1.0, right)
     if isinstance(left, dict):
-        if left.keys() != right.keys():
+        if len(left) != len(right):
             return False
-        return all(_same_value(value, right[key]) for key, value in left.items())
+        for key, value in left.items():
+            if key not in right:
+                return False
+            other = right[key]
+            if value is other and type(value) is str:
+                continue
+            if not _same_value(value, other):
+                return False
+        return True
     if isinstance(left, (list, tuple)):
         if len(left) != len(right):
             return False
@@ -143,6 +151,54 @@ def _protected_tool_error(original: Messages, output: Messages, context: PhaseCo
     return None
 
 
+def _proposal_count(
+    original: Messages, candidate: Messages, model: str, tokens_before: int
+) -> tuple[bool, int]:
+    """Recount sparse edits under the full conversation's framing rules."""
+    if len(candidate) != len(original) or type(candidate) is not type(original):
+        return False, count_tokens_messages(candidate, model)
+
+    removed: Messages = []
+    added: Messages = []
+    # Two subset counts are worthwhile only for a small fraction of edits.
+    limit = min(16, len(original) // 4)
+    for old, new in zip(original, candidate, strict=True):
+        if new is not old and not _same_value(new, old):
+            if len(added) >= limit:
+                return False, count_tokens_messages(candidate, model)
+            removed.append(old)
+            added.append(new)
+    if not added:
+        return True, tokens_before
+    protocol = _detect_protocol(original)
+    if protocol != _detect_protocol(candidate):
+        return False, count_tokens_messages(candidate, model)
+    # Both nonempty subsets have equal framing, including the request overhead.
+    before = count_tokens_messages(removed, model, protocol=protocol)
+    after = count_tokens_messages(added, model, protocol=protocol)
+    return False, tokens_before + after - before
+
+
+def _copy_messages(messages: Messages) -> Messages:
+    """Copy flat chat turns cheaply while preserving aliases across the snapshot."""
+    if type(messages) is not list:
+        return deepcopy(messages)
+    result: Messages = []
+    memo: dict[int, Any] = {id(messages): result}
+    for message in messages:
+        if id(message) in memo:
+            result.append(memo[id(message)])
+        elif type(message) is dict and all(
+            type(key) is str and type(value) is str for key, value in message.items()
+        ):
+            copied = message.copy()
+            memo[id(message)] = copied
+            result.append(copied)
+        else:
+            result.append(deepcopy(message, memo))
+    return result
+
+
 class PhaseRunner:
     """Run one transform, validate its result, and report or roll back."""
 
@@ -162,6 +218,7 @@ class PhaseRunner:
         tokens_before: int,
         *,
         applicable: Callable[[Messages], bool] | None = None,
+        copy_on_write: bool = False,
     ) -> PhaseOutcome:
         """Run with the validated count from the preceding pipeline phase."""
         started = time.perf_counter()
@@ -174,7 +231,9 @@ class PhaseRunner:
         metadata: dict[str, Any] = {}
         try:
             if applicable is None or applicable(messages):
-                proposed = phase.transform(deepcopy(messages))
+                # Only internal transforms that replace changed records may share
+                # the previous snapshot. Public phases always get an isolated copy.
+                proposed = phase.transform(messages if copy_on_write else _copy_messages(messages))
                 proposal = (
                     proposed if isinstance(proposed, PhaseProposal) else PhaseProposal(proposed)
                 )
@@ -182,9 +241,8 @@ class PhaseRunner:
                 _validate_message_shape(candidate)
                 # JSON keys are sorted by the estimator. Equality must still
                 # distinguish signed zero and nested bool/int changes.
-                unchanged = _same_value(candidate, messages)
-                count = (
-                    tokens_before if unchanged else count_tokens_messages(candidate, context.model)
+                unchanged, count = _proposal_count(
+                    messages, candidate, context.model, tokens_before
                 )
                 if phase.preserve_message_count and len(candidate) != len(messages):
                     error = "message count changed"

@@ -24,6 +24,7 @@ from typing import Literal
 from ..analysis.query_relevance import lexical_terms, query_evidence_indices
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
+from .semantic_dedup import SemanticDedup
 
 # ---------------------------------------------------------------------------
 # Sentence splitting — handles common English abbreviations and edge cases
@@ -339,6 +340,46 @@ def _protected_sentence_indices(
     return relevant
 
 
+_NUMBER = re.compile(r"([0-9]+)")
+
+
+def _numbered_step(previous: list[str], current: list[str]) -> tuple[int, ...]:
+    """Identify fields advancing by one, with all other text exactly equal."""
+    if len(previous) != len(current):
+        return ()
+    advancing = []
+    for index, (old, new) in enumerate(zip(previous, current, strict=True)):
+        if old == new:
+            continue
+        if index % 2 == 0 or max(len(old), len(new)) > 18:
+            return ()
+        if str(int(old) + 1).zfill(len(old)) != new:
+            return ()
+        advancing.append(index)
+    return tuple(advancing)
+
+
+def _adaptive_selection(sentences: list[str], relevant: set[int], k: int) -> set[int] | None:
+    """Thin predictable numbered runs only for a focused evidence lookup."""
+    if len(sentences) < 12 or not relevant or len(relevant) >= k:
+        return None
+    keep = {0, len(sentences) - 1}
+    for index in relevant:
+        keep.update(range(max(0, index - 1), min(len(sentences), index + 2)))
+    previous = _NUMBER.split(sentences[0])
+    last_step: tuple[int, ...] = ()
+    for index in range(1, len(sentences)):
+        current = _NUMBER.split(sentences[index])
+        step = _numbered_step(previous, current)
+        # Drop only interior records with the same progression on both sides.
+        if not step or step != last_step:
+            keep.add(index - 1)
+        if len(keep) >= k:
+            return None
+        previous, last_step = current, step
+    return keep
+
+
 class TextCompressor:
     """Sentence-level text compression with TF-IDF ranking.
 
@@ -354,7 +395,8 @@ class TextCompressor:
         keep_ratio: float = 0.5,
         min_sentences: int = 3,
         max_sentences: int | None = None,
-        selection_strategy: Literal["tfidf", "mmr"] = "tfidf",
+        selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf",
+        semantic_selector: SemanticDedup | None = None,
     ) -> None:
         if not 0.0 < keep_ratio <= 1.0:
             raise ValueError("keep_ratio must be in (0, 1]")
@@ -364,9 +406,12 @@ class TextCompressor:
             not isinstance(max_sentences, int) or isinstance(max_sentences, bool) or max_sentences <= 0
         ):
             raise ValueError("max_sentences must be a positive integer or None")
-        if selection_strategy not in {"tfidf", "mmr"}:
-            raise ValueError("selection_strategy must be tfidf or mmr")
+        if selection_strategy not in {"tfidf", "mmr", "adaptive", "semantic"}:
+            raise ValueError("selection_strategy must be tfidf, mmr, adaptive or semantic")
         self.selection_strategy = selection_strategy
+        self._semantic_selector = semantic_selector
+        if selection_strategy == "semantic" and semantic_selector is None:
+            self._semantic_selector = SemanticDedup()
         self.keep_ratio = keep_ratio
         self.min_sentences = min_sentences
         self.max_sentences = max_sentences
@@ -412,10 +457,19 @@ class TextCompressor:
         relevant = _protected_sentence_indices(
             sentences, query_terms or set(), protected_sentences=protected_sentences,
         )
-        # When protected evidence fills the budget, ranking cannot change
-        # the selection. Both strategies retain every protected sentence.
-        keep_indices = set(relevant)
-        if len(keep_indices) < k:
+        adaptive = None
+        if self.selection_strategy == "semantic" and self._semantic_selector is not None:
+            # Keep unmatched sentences even when they exceed the nominal budget.
+            protected = relevant | {i - 1 for i in relevant} | {i + 1 for i in relevant}
+            for index, sentence in enumerate(sentences):
+                if _BACKWARD_REFERENCE.match(sentence):
+                    protected.update((index - 1, index))
+            omitted = self._semantic_selector.redundant_sentences(sentences, protected)
+            adaptive = set(range(n)) - omitted
+        elif self.selection_strategy == "adaptive":
+            adaptive = _adaptive_selection(sentences, relevant, k)
+        keep_indices = adaptive if adaptive is not None else set(relevant)
+        if adaptive is None and len(keep_indices) < k:
             scored = _score_sentences(sentences)
             scored.sort(key=lambda x: x[0], reverse=True)
             if self.selection_strategy == "mmr":

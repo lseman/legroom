@@ -1,6 +1,15 @@
 {
   "schema_version": 2,
   "name": "legroom-model-answer-replay-v1",
+  "strategies": [
+    {
+      "name": "legroom_adaptive",
+      "base": "legroom",
+      "config": {
+        "text_selection_strategy": "adaptive"
+      }
+    }
+  ],
   "fixtures": [
     {
       "path": "fixtures/plain_text_query.json",

@@ -45,8 +45,8 @@ class CompressConfig:
     query_aware: bool = True
     # Fraction of plain-text sentences retained, before query-evidence protection.
     text_keep_ratio: float = 0.5
-    # Experimental bounded redundancy-aware sentence selection.
-    text_selection_strategy: Literal["tfidf", "mmr"] = "tfidf"
+    # Adaptive can retain fewer predictable numbered records than the nominal ratio.
+    text_selection_strategy: Literal["tfidf", "mmr", "adaptive", "semantic"] = "tfidf"
     # Opt-in ML token-retention compression (Kompress-v2-base) for plain-text
     # content. Lossy and requires `pip install legroom[ml]` plus the model
     # files (see README) — falls back to the sentence-ranking TextCompressor when

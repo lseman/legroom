@@ -28,8 +28,10 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections import OrderedDict
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from threading import RLock
 from typing import Any
 
 from ..analysis.tokenizer import count_tokens_messages
@@ -68,6 +70,14 @@ def _is_stable_message(msg: dict[str, Any]) -> bool:
     return False
 
 
+def _prefix_length(messages: list[dict[str, Any]]) -> int:
+    """Only a contiguous leading run can be reused without reordering turns."""
+    for index, message in enumerate(messages):
+        if not _is_stable_message(message):
+            return index
+    return len(messages)
+
+
 def _prefix_key(messages: list[dict[str, Any]], model: str) -> str:
     """Compute a stable key for the prefix portion of the messages.
 
@@ -77,9 +87,7 @@ def _prefix_key(messages: list[dict[str, Any]], model: str) -> str:
     """
     import json
 
-    prefix = [msg for msg in messages if _is_stable_message(msg)]
-    if not prefix:
-        prefix = messages[:1]  # Fallback: at least the first message
+    prefix = messages[:_prefix_length(messages)]
     document = json.dumps(
         [model, *prefix],
         ensure_ascii=False,
@@ -93,12 +101,8 @@ def _prefix_key(messages: list[dict[str, Any]], model: str) -> str:
 class _PrefixEntry:
     """A cached compressed prefix.
 
-    Stores the *compressed* prefix messages and the *original* tail
-    messages (the conversation portion after the prefix). On a cache
-    hit, the pipeline reconstructs the full prompt as
-    ``compressed_prefix + original_tail``, letting the tail be
-    compressed by the normal pipeline while the prefix stays
-    byte-identical across requests.
+    Normal lookups retain only the prefix. The caller supplies the current
+    tail on each request. Explicit put calls can also store a tail snapshot.
     """
     key: str
     prefix_messages: list[dict[str, Any]]
@@ -137,9 +141,7 @@ class StablePrefixCache:
 
     Usage pattern:
         cache = StablePrefixCache()
-        prefix_entry = cache.get_or_compute(messages, model, compress_fn)
-        # prefix_entry.prefix_messages is the pre-compressed prefix
-        # prefix_entry.prefix_tokens is the token count
+        prefix, tail = cache.get_or_compute(messages, model, compress_fn)
     """
 
     def __init__(self, maxsize: int = _DEFAULT_MAX_ENTRIES) -> None:
@@ -147,17 +149,19 @@ class StablePrefixCache:
             raise ValueError("maxsize must be positive")
         self._entries: OrderedDict[str, _PrefixEntry] = OrderedDict()
         self._maxsize = maxsize
+        self._lock = RLock()
         self._metrics = PrefixCacheMetrics()
 
     def get(self, key: str) -> _PrefixEntry | None:
         """Return a cached prefix entry or None."""
-        entry = self._entries.get(key)
-        if entry is None:
-            self._metrics.misses += 1
-            return None
-        self._entries.move_to_end(key)
-        self._metrics.hits += 1
-        return entry
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self._metrics.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._metrics.hits += 1
+        return deepcopy(entry)
 
     def key_for_messages(
         self, messages: list[dict[str, Any]], model: str
@@ -175,24 +179,24 @@ class StablePrefixCache:
         key: str,
         prefix_messages: list[dict[str, Any]],
         tail_messages: list[dict[str, Any]] | None = None,
-    ) -> None:
-        """Cache a compressed prefix entry."""
-        prefix_tokens = count_tokens_messages(prefix_messages, "gpt-4o")
+        *,
+        model: str = "gpt-4o",
+    ) -> int:
+        """Store an isolated snapshot and return its model-specific token count."""
+        prefix_tokens = count_tokens_messages(prefix_messages, model)
         entry = _PrefixEntry(
             key=key,
-            prefix_messages=prefix_messages,
-            tail_messages=tail_messages or [],
+            prefix_messages=deepcopy(prefix_messages),
+            tail_messages=deepcopy(tail_messages or []),
             prefix_tokens=prefix_tokens,
         )
-        # Check if key already exists (update)
-        if key in self._entries:
+        with self._lock:
+            self._entries[key] = entry
             self._entries.move_to_end(key)
-            self._entries[key] = entry
-        else:
-            self._entries[key] = entry
-            while len(self._entries) > self._maxsize:
+            if len(self._entries) > self._maxsize:
                 self._entries.popitem(last=False)
                 self._metrics.evictions += 1
+        return prefix_tokens
 
     def get_or_compute(
         self,
@@ -206,26 +210,26 @@ class StablePrefixCache:
         the pre-compressed stable prefix and tail_messages is the original
         conversation tail (to be compressed separately).
         """
+        end = _prefix_length(messages)
+        prefix, _, _ = self.resolve_prefix(messages[:end], model, compress_fn)
+        return prefix, messages[end:]
+
+    def resolve_prefix(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        compress_fn: Callable[[list[dict[str, Any]], str], list[dict[str, Any]]],
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Return the compressed prefix, its token count and cache hit status."""
+        if not messages:
+            return [], 0, False
         key = _prefix_key(messages, model)
         entry = self.get(key)
         if entry is not None:
-            # Return cached prefix + original tail
-            tail = [msg for msg in messages if not _is_stable_message(msg)]
-            return deepcopy(entry.prefix_messages), tail
-
-        # Cache miss — compute the prefix by compressing only the prefix messages
-        prefix_messages = [msg for msg in messages if _is_stable_message(msg)]
-        # Empty prefix? Use first message
-        if not prefix_messages:
-            prefix_messages = messages[:1]
-
-        prefix_compressed = compress_fn(prefix_messages, model)
-
-        # Split original messages
-        tail = [msg for msg in messages if not _is_stable_message(msg)]
-
-        self.put(key, prefix_compressed, tail)
-        return prefix_compressed, tail
+            return entry.prefix_messages, entry.prefix_tokens, True
+        prefix = compress_fn(deepcopy(messages), model)
+        tokens = self.put(key, prefix, model=model)
+        return prefix, tokens, False
 
     @property
     def metrics(self) -> PrefixCacheMetrics:
@@ -236,8 +240,9 @@ class StablePrefixCache:
         return len(self._entries)
 
     def clear(self) -> None:
-        self._entries.clear()
-        self._metrics = PrefixCacheMetrics()
+        with self._lock:
+            self._entries.clear()
+            self._metrics = PrefixCacheMetrics()
 
     def to_dict(self) -> dict[str, Any]:
         return {
