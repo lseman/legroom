@@ -111,6 +111,7 @@ class ContentRouter:
         text_keep_ratio: float = 0.5,
         cache_max_bytes: int = 16 * 1024 * 1024,
         text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
+        diff_context_lines: int | None = None,
     ) -> None:
         self._detector = ContentDetector()
         self._crusher = SmartCrusher()
@@ -124,7 +125,7 @@ class ContentRouter:
         self._html_compressor = HTMLCompressor()
         self._csv_compressor = CSVCompressor()
         self._yaml_compressor = YAMLCompressor()
-        self._git_diff_compressor = GitDiffCompressor()
+        self._git_diff_compressor = GitDiffCompressor(context_lines=diff_context_lines)
         self._cache = CompressionCache(max_size=cache_size, max_bytes=cache_max_bytes)
 
         # Opt-in, best-effort: missing optional deps or model files just

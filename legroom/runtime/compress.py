@@ -67,6 +67,7 @@ def compress(
         verbosity_level=cfg.verbosity_level,
         text_keep_ratio=cfg.text_keep_ratio,
         text_selection_strategy=cfg.text_selection_strategy,
+        diff_context_lines=cfg.diff_context_lines,
         ml_compress_enabled=cfg.ml_compress_enabled,
         ml_model_path=cfg.ml_model_path,
         ml_tokenizer_path=cfg.ml_tokenizer_path,

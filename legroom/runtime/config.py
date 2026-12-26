@@ -47,6 +47,9 @@ class CompressConfig:
     text_keep_ratio: float = 0.5
     # Adaptive can retain fewer predictable numbered records than the nominal ratio.
     text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf"
+    # Opt-in, lossy: keep only this many unchanged lines around each change in
+    # Git diffs. The result remains a valid patch. None keeps every line.
+    diff_context_lines: int | None = None
     # Opt-in ML token-retention compression (Kompress-v2-base) for plain-text
     # content. Lossy and requires `pip install legroom[ml]` plus the model
     # files (see README) — falls back to the sentence-ranking TextCompressor when

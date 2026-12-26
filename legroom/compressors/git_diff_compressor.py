@@ -1,4 +1,4 @@
-"""Reversible repeated-line factoring for patch evidence."""
+"""Reversible repeated-line factoring and opt-in context trimming for patches."""
 
 from __future__ import annotations
 
@@ -56,17 +56,116 @@ def expand_diff(content: str, *, max_output_chars: int = _MAX_OUTPUT_CHARS, max_
     return "".join(result)
 
 
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", re.DOTALL)
+
+
+def _hunk_range(consumed: int, count: int) -> str:
+    # An empty side names the line before the hunk, as git does.
+    start = consumed + 1 if count else consumed
+    return str(start) if count == 1 else f"{start},{count}"
+
+
+def _trim_hunk(header: re.Match[str], body: list[str], context: int) -> list[str]:
+    """Split one complete hunk around its changes, like ``git diff -U<context>``."""
+    changed = [index for index, line in enumerate(body) if line[:1] in {"+", "-"}]
+    keep: set[int] = set()
+    for index in changed:
+        # Marker lines ("\\ No newline...") are not context and cost no budget.
+        for step in (-1, 1):
+            cursor, remaining = index + step, context
+            while 0 <= cursor < len(body) and remaining:
+                keep.add(cursor)
+                remaining -= body[cursor][:1] != "\\"
+                cursor += step
+    keep.update(changed)
+    for index, line in enumerate(body):
+        if line.startswith("\\"):
+            keep.discard(index)
+            if index - 1 in keep:
+                keep.add(index)
+
+    old_start, old_count, new_start, new_count, section = header.groups()
+    # Lines of each file preceding the current position.
+    old = int(old_start) - (old_count != "0")
+    new = int(new_start) - (new_count != "0")
+    result: list[str] = []
+    index = 0
+    while index < len(body):
+        kept = index in keep
+        end = index
+        while end < len(body) and (end in keep) == kept:
+            end += 1
+        lines = body[index:end]
+        removed = sum(line[:1] not in {"+", "\\"} for line in lines)
+        added = sum(line[:1] not in {"-", "\\"} for line in lines)
+        if kept:
+            # The section heading describes only the original hunk's start.
+            suffix = section if not result else "\n"
+            result.append(f"@@ -{_hunk_range(old, removed)} +{_hunk_range(new, added)} @@{suffix}")
+            result.extend(lines)
+        old += removed
+        new += added
+        index = end
+    return result
+
+
+def _trim_context(content: str, context: int) -> str:
+    """Reduce unified-diff context, leaving incomplete or combined hunks as is."""
+    # Split on newlines only: patch lines may contain other line separators.
+    lines = re.findall(r"[^\n]*\n|[^\n]+", content)
+    result: list[str] = []
+    index = 0
+    while index < len(lines):
+        header = _HUNK.match(lines[index])
+        if header is None:
+            result.append(lines[index])
+            index += 1
+            continue
+        old_left = int(header.group(2) or 1)
+        new_left = int(header.group(4) or 1)
+        end = index + 1
+        # Counts, not prefixes, end a hunk: a removed "-- x" line reads "--- x".
+        while end < len(lines) and (old_left > 0 or new_left > 0 or lines[end].startswith("\\")):
+            kind = lines[end][:1]
+            if kind not in {" ", "+", "-", "\\", "\n"}:
+                break
+            old_left -= kind in {" ", "-", "\n"}
+            new_left -= kind in {" ", "+", "\n"}
+            end += 1
+        body = lines[index + 1:end]
+        complete = old_left == new_left == 0 and any(line[:1] in {"+", "-"} for line in body)
+        result.extend(_trim_hunk(header, body, context) if complete else lines[index:end])
+        index = end
+    return "".join(result)
+
+
 class GitDiffCompressor:
     """Factor exact repeated lines without dropping patch evidence.
 
-    Output is either the untouched patch or a tagged JSON codec;
-    use expand_diff before feeding a packed result to patch application tools.
+    Output is either a patch or a tagged JSON codec; use expand_diff before
+    feeding a packed result to patch application tools. Setting
+    ``context_lines`` also drops unchanged lines farther than that from a
+    change. This is lossy, but the result remains a valid patch.
     """
+
+    def __init__(self, context_lines: int | None = None) -> None:
+        if context_lines is not None and (
+            not isinstance(context_lines, int) or isinstance(context_lines, bool) or context_lines < 0
+        ):
+            raise ValueError("context_lines must be a nonnegative integer or None")
+        self.context_lines = context_lines
 
     def compress(self, content: str, source_hint: str = "git_diff", model: str = "gpt-4o") -> CompressOutput:
         before = count_tokens(content, model)
         compressed = content
         representation = "original"
+        trimmed = False
+        if self.context_lines is not None:
+            candidate = _trim_context(content, self.context_lines)
+            candidate_tokens = count_tokens(candidate, model)
+            if candidate_tokens < before:
+                content = compressed = candidate
+                trimmed = True
         if len(content) <= _MAX_OUTPUT_CHARS and _DIFF.search(content):
             lines = content.splitlines(keepends=True)
             frequencies = Counter(lines)
@@ -102,10 +201,10 @@ class GitDiffCompressor:
                     "dictionary": dictionary, "segments": segments,
                 }, ensure_ascii=False, separators=(",", ":"))
                 if (len(dictionary) <= _MAX_SEGMENTS and len(segments) <= _MAX_SEGMENTS
-                        and count_tokens(candidate, model) < before):
+                        and count_tokens(candidate, model) < count_tokens(content, model)):
                     compressed = candidate
                     representation = "line_dictionary_v1"
         return CompressOutput(
             compressed, before, count_tokens(compressed, model), "git_diff_compressor",
-            content_type="git_diff", metadata={"representation": representation, "reversible": True},
+            content_type="git_diff", metadata={"representation": representation, "reversible": not trimmed, "context_trimmed": trimmed},
         )

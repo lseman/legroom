@@ -150,6 +150,20 @@ their original positions, while other contiguous runs can use the lossless matri
 This can cost more tokens than factoring every record; all original values and
 relationships still survive either representation.
 
+### Trimming diff context
+
+Diffs keep every line by default. Set `diff_context_lines` to keep only that many
+unchanged lines around each change:
+
+```python
+result = compress(messages, config=CompressConfig(diff_context_lines=1))
+```
+
+Every changed line survives, and hunk headers are rewritten so line numbers stay
+correct and the result remains a valid patch. Dropped lines cannot be restored
+by `expand_diff()`, even when the question mentions them. With `0`, applying the
+patch requires `git apply --unidiff-zero`. Combined merge diffs are unchanged.
+
 ### Reversible Git diffs
 
 ```python

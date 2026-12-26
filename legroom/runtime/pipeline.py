@@ -246,8 +246,10 @@ class CompressPhase:
         text_keep_ratio: float = 0.5,
         text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
         cache_namespace: str | None = None,
+        diff_context_lines: int | None = None,
     ) -> None:
         self._router = ContentRouter(
+            diff_context_lines=diff_context_lines,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,
@@ -535,6 +537,7 @@ class TransformPipeline:
         *,
         shared_prefix_cache: StablePrefixCache | None = None,
         content_cache: ContentHashCache | None = None,
+        diff_context_lines: int | None = None,
     ) -> None:
         self.compress_enabled = compress_enabled
         self.cache_align_enabled = cache_align_enabled
@@ -560,8 +563,9 @@ class TransformPipeline:
         self.compressor = CompressPhase(
             cache=content_cache if shareable else None,
             cache_namespace=(
-                f"local:{text_keep_ratio!r}:{text_selection_strategy}" if shareable else None
+                f"local:{text_keep_ratio!r}:{text_selection_strategy}:{diff_context_lines!r}" if shareable else None
             ),
+            diff_context_lines=diff_context_lines,
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,

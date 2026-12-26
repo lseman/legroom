@@ -62,6 +62,12 @@ class ContentDetector:
             except (json.JSONDecodeError, ValueError):
                 pass
 
+        # A patch may contain lines resembling any other format.
+        if stripped.startswith(("diff --git ", "commit ")) and "\ndiff --git " in f"\n{stripped}" and (
+            self.GIT_HUNK_HEADER.search(stripped)
+        ):
+            return "git_diff"
+
         # Explicit document headings outrank incidental log/search/CSV syntax
         # in their prose and fenced examples. Python modules may use root-level
         # comments that look like headings, so verify that ambiguity first.
