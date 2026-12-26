@@ -8,8 +8,12 @@ from typing import Any
 from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
 from .config import CompressConfig, CompressResult
-from .pipeline import TransformPipeline
+from .pipeline import ContentHashCache, TransformPipeline
 from .stable_prefix import StablePrefixCache
+
+# Agents resend their whole history every turn. Keep per-message results across
+# calls so that only new content needs compressing.
+_content_cache = ContentHashCache(maxsize=4096, max_bytes=32 * 1024 * 1024)
 
 
 def compress(
@@ -76,6 +80,7 @@ def compress(
         strict=cfg.strict,
         stable_prefix_cache_enabled=cfg.stable_prefix_cache_enabled,
         shared_prefix_cache=shared_prefix_cache,
+        content_cache=_content_cache,
         stable_prefix_cache_maxsize=cfg.stable_prefix_cache_maxsize,
         llm_summarize_enabled=cfg.llm_summarize_enabled,
         llm_api_base=cfg.llm_api_base,

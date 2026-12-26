@@ -10,7 +10,7 @@ Two complementary passes:
    every line unique, so exact-run collapse alone is a no-op on realistic
    logs. This pass parses the common
    ``[timestamp] LEVEL [tag] message key=value ...`` shape, groups lines by
-   (level, tag, message core) with the variable ``key=value`` fields masked,
+   (level, tag, message core) with ``key=value`` fields and numbers masked,
    and replaces each group that recurs at least ``min_pattern_count`` times
    with one summary line that keeps the first timestamp and enumerates the
    observed field values.
@@ -37,10 +37,22 @@ _KEEP_LEVELS = frozenset(
 # Optional leading timestamp token, an ALL-CAPS level word (optionally
 # followed by a colon), then the message.
 _LINE_RE = re.compile(r"^(?P<ts>\S+\s+)?(?P<level>[A-Z][A-Z0-9]{1,7})[:\s]+(?P<rest>\S.*)$")
+# Full dates may contain a space, and Python logging adds " - logger - LEVEL - ".
+_DATED_LINE_RE = re.compile(
+    r"^(?P<ts>\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?)"
+    r"\s+(?:-\s+)?(?:(?P<logger>[\w.\-]+)\s+-\s+)?"
+    r"\[?(?P<level>[A-Z][A-Z0-9]{1,7})\]?(?:\s+-\s+|[:\s]+)(?P<rest>\S.*)$"
+)
+# Standalone numbers in the message, optionally followed by a unit. Digits in
+# identifiers, versions, paths, dates and addresses are part of the message.
+_NUM_RE = re.compile(
+    r"(?<![\w.:/#-])\d+(?:\.\d+)?(?=(?:[mun]?s|%|[KMGT]?i?B)?(?!\w|[.:/-]\w))"
+)
 # key=value fields anywhere in the message.
 _KV_RE = re.compile(r"([A-Za-z_][\w.]*)=(\S+)")
 # Optional [tag] prefix of the message.
 _TAG_RE = re.compile(r"\[([^\]]+)\]\s+")
+_NUMERIC_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -176,54 +188,70 @@ class LogCompressor:
 
     def _parse_line(self, line: str, index: int) -> _StructuredLine | None:
         """Parse one line; return None when it does not look structured."""
-        m = _LINE_RE.match(line)
+        m = _DATED_LINE_RE.match(line) or _LINE_RE.match(line)
         if m is None:
             return None
         rest = m.group("rest")
-        tag = ""
+        tag = m.groupdict().get("logger") or ""
         tag_m = _TAG_RE.match(rest)
         if tag_m is not None:
-            tag = tag_m.group(1)
+            tag = f"{tag}] [{tag_m.group(1)}" if tag else tag_m.group(1)
             rest = rest[tag_m.end() :]
-        fields = tuple((m.group(1), m.group(2)) for m in _KV_RE.finditer(rest))
+        fields = [(m.group(1), m.group(2)) for m in _KV_RE.finditer(rest)]
         core = _WS_RE.sub(" ", _KV_RE.sub(" ", rest)).strip()
+        # A literal placeholder in the source would be ambiguous.
+        if "{" not in core:
+            numbers: list[tuple[str, str]] = []
+
+            def mask(match: re.Match[str]) -> str:
+                numbers.append((f"{{{len(numbers) + 1}}}", match.group()))
+                return numbers[-1][0]
+
+            core = _NUM_RE.sub(mask, core)
+            fields = [*numbers, *fields]
         return _StructuredLine(
             index=index,
             timestamp=(m.group("ts") or "").strip(),
             level=m.group("level"),
             tag=tag,
             core=core,
-            fields=fields,
+            fields=tuple(fields),
         )
 
     def _format_summary(self, members: list[_StructuredLine]) -> str:
         """Render a pattern group as one summary line."""
         first = members[0]
+        # Field values across the group, in first-seen key order.
+        field_values: dict[str, dict[str, None]] = {}
+        for m in members:
+            for key, value in m.fields:
+                field_values.setdefault(key, {})[value] = None
+        core = first.core
+        for key in [key for key in field_values if key.startswith("{")]:
+            if len(field_values[key]) == 1:
+                core = core.replace(key, next(iter(field_values.pop(key))))
         head = f"[{len(members)}x] "
         if first.timestamp:
             head += f"{first.timestamp} "
         head += first.level
         if first.tag:
             head += f" [{first.tag}]"
-        if first.core:
-            head += f" {first.core}"
+        if core:
+            head += f" {core}"
         parts = [head]
-        # Field values across the group, in first-seen key order.
-        field_values: dict[str, list[str]] = {}
-        for m in members:
-            for key, value in m.fields:
-                field_values.setdefault(key, []).append(value)
         for key, values in field_values.items():
-            distinct: list[str] = []
-            for v in values:
-                if v not in distinct:
-                    distinct.append(v)
+            distinct = list(values)
             if len(distinct) == 1:
                 parts.append(f"{key}={distinct[0]}")
             else:
                 shown = ",".join(distinct[: self.max_enumerated_values])
                 extra = len(distinct) - self.max_enumerated_values
                 if extra > 0:
-                    shown += f" (+{extra} more)"
+                    # Outliers are often the point of a numeric field.
+                    if all(_NUMERIC_RE.fullmatch(value) for value in distinct):
+                        low, high = min(distinct, key=float), max(distinct, key=float)
+                        shown += f" (+{extra} more, {low} to {high})"
+                    else:
+                        shown += f" (+{extra} more)"
                 parts.append(f"{key}={shown}")
         return " ".join(parts)

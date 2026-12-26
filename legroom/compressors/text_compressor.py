@@ -17,7 +17,7 @@ import math
 import re
 import sys
 from collections import Counter, OrderedDict
-from itertools import chain, islice
+from itertools import chain, groupby, islice
 from threading import RLock
 from typing import Literal
 
@@ -53,6 +53,22 @@ _SENTENCE_BOUNDARY = re.compile(
 _SENTENCE_OPENERS = frozenset('"\'(（[【“‘«「『')  # noqa: RUF001 — intentional Unicode sentence punctuation
 
 _COMPRESS_SUMMARY = "[{n} sentences omitted]"
+_REPEAT_SUMMARY = "... (repeated {n} times)"
+# Shorter runs cost about as much as their marker.
+_MIN_REPEAT_RUN = 4
+
+# Outcome lines in command output. Rarity ranking alone can discard the one
+# line that matters after hundreds of similar progress lines.
+_FAILURE = re.compile(
+    r"\b(?:errors?|fail(?:ed|ures?)|fatal|panic(?:ked)?|exceptions?|traceback|critical|abort(?:ed)?"
+    r"|undefined reference|segmentation fault|core dumped|\d+ passed|exit (?:code|status))\b"
+    r"|\w(?:Error|Exception)\b|^E {3}",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NO_FAILURE = re.compile(r"\b(?:0|no|zero|without)\s+(?:errors?|fail(?:ed|ures?)|exceptions?)\b", re.IGNORECASE)
+_DIGITS = re.compile(r"\d+")
+_MAX_SAME_FAILURE = 3
+_MAX_FAILURE_DETAIL = 20
 
 # A following sentence may carry a constraint through a backward reference
 # rather than repeating the queried name. This conservative English cue does
@@ -339,6 +355,53 @@ def _protected_sentence_indices(
     return relevant
 
 
+def failure_evidence(content: str) -> set[str]:
+    """Return sentences reporting failures, with their indented detail lines.
+
+    Detail lines cover stack frames and compiler notes. Failures differing only
+    in digits are pinned a few times, so a flood of them remains compressible.
+    """
+    if not _FAILURE.search(content):
+        return set()
+    evidence: set[str] = set()
+    seen: Counter[str] = Counter()
+    detail = 0
+    traceback = False
+    for line in content.splitlines():
+        if _FAILURE.search(_NO_FAILURE.sub("", line)):
+            template = _DIGITS.sub("0", line)
+            seen[template] += 1
+            pinned = seen[template] <= _MAX_SAME_FAILURE
+            detail = _MAX_FAILURE_DETAIL if pinned else 0
+            traceback = pinned and line.lstrip().startswith("Traceback ")
+        elif line[:1].isspace() and line.strip():
+            pinned = detail > 0
+            detail -= 1
+        else:
+            # The exception following a traceback need not be named "...Error".
+            pinned = traceback and bool(line.strip())
+            detail = 0
+            traceback = False
+        if pinned:
+            evidence.update(_split_sentences(line))
+    return evidence
+
+
+def _collapse_runs(sentences: list[str], keep: set[str]) -> tuple[list[str], list[int]]:
+    """Merge long runs of identical adjacent sentences into one entry and a count."""
+    merged: list[str] = []
+    counts: list[int] = []
+    for sentence, run in groupby(sentences):
+        length = sum(1 for _ in run)
+        if length >= _MIN_REPEAT_RUN and sentence not in keep:
+            merged.append(sentence)
+            counts.append(length)
+        else:
+            merged.extend([sentence] * length)
+            counts.extend([1] * length)
+    return merged, counts
+
+
 _NUMBER = re.compile(r"([0-9]+)")
 
 
@@ -431,11 +494,21 @@ class TextCompressor:
         # Split the source directly: spaces and tabs inside retained evidence
         # can be literal values, rather than expendable presentation layout.
         sentences = _split_sentences_cached(content)
-        n = len(sentences)
-
-        if n < self.min_sentences:
+        if len(sentences) < self.min_sentences:
             tokens = count_tokens(content, model)
             return CompressOutput(content, tokens, tokens, "text_compressor")
+
+        # Query matches are found before merging runs: repeated evidence must
+        # keep its multiplicity, and merging would change term frequencies.
+        relevant = _protected_sentence_indices(
+            sentences, query_terms or set(), protected_sentences=protected_sentences,
+        )
+        relevant_text = {sentences[index] for index in relevant}
+        merged, counts = _collapse_runs(sentences, relevant_text)
+        if len(merged) != len(sentences):
+            sentences = merged
+            relevant = {i for i, sentence in enumerate(sentences) if sentence in relevant_text}
+        n = len(sentences)
 
         # How many to keep
         k = max(self.min_sentences, int(n * self.keep_ratio))
@@ -449,25 +522,26 @@ class TextCompressor:
         # shared field name ("checksum") must not pin every record when the
         # query also names a specific batch. If no term distinguishes records,
         # conservatively retain all matches to the broad query.
-        relevant = _protected_sentence_indices(
-            sentences, query_terms or set(), protected_sentences=protected_sentences,
-        )
+        # Reported failures are pinned too. They count toward the budget rather
+        # than extending it.
+        failures = failure_evidence(content)
+        pinned = relevant | {i for i, sentence in enumerate(sentences) if sentence in failures}
         adaptive = None
         if self.selection_strategy == "adaptive":
             adaptive = _adaptive_selection(sentences, relevant, k)
-        keep_indices = adaptive if adaptive is not None else set(relevant)
+        keep_indices = adaptive | pinned if adaptive is not None else set(pinned)
         if adaptive is None and len(keep_indices) < k:
             scored = _score_sentences(sentences)
             scored.sort(key=lambda x: x[0], reverse=True)
             if self.selection_strategy == "mmr":
-                keep_indices = _select_mmr(sentences, scored, relevant, k)
+                keep_indices = _select_mmr(sentences, scored, pinned, k)
             else:
                 for _, idx in scored:
                     if len(keep_indices) >= k:
                         break
                     keep_indices.add(idx)
 
-        if len(keep_indices) == n:
+        if len(keep_indices) == sum(counts):
             tokens = count_tokens(content, model)
             return CompressOutput(
                 content, tokens, tokens, "text_compressor",
@@ -484,8 +558,10 @@ class TextCompressor:
                     output_parts.append(_COMPRESS_SUMMARY.format(n=omitted_count))
                     omitted_count = 0
                 output_parts.append(sentence)
+                if counts[i] > 1:
+                    output_parts.append(_REPEAT_SUMMARY.format(n=counts[i]))
             else:
-                omitted_count += 1
+                omitted_count += counts[i]
         if omitted_count:
             output_parts.append(_COMPRESS_SUMMARY.format(n=omitted_count))
 

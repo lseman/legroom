@@ -234,7 +234,7 @@ def test_custom_compression_mutation_then_failure_rolls_back(monkeypatch):
 def test_block_rewrite_copies_only_changed_path():
     phase = pipeline.CompressPhase()
     text = "repeated content " * 100
-    phase._cache.put(text, "short", namespace=f"{phase._cache_namespace}:gpt-4o")
+    phase._cache.put(text, "short", namespace=phase._result_namespace(text, set(), "gpt-4o", None))
     opaque = {"type": "opaque", "data": [1, 2]}
     message = {"role": "assistant", "content": [opaque, {"type": "text", "text": text}]}
     result = phase._compress_single(message, set(), "gpt-4o")

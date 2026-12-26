@@ -22,7 +22,7 @@ from .markdown_compressor import MarkdownCompressor
 from .ml_compressor import MLTextCompressor
 from .search_compressor import SearchCompressor
 from .smart_crusher import SmartCrusher
-from .text_compressor import TextCompressor
+from .text_compressor import TextCompressor, failure_evidence
 from .yaml_compressor import YAMLCompressor
 
 logger = logging.getLogger(__name__)
@@ -362,6 +362,8 @@ class ContentRouter:
 
         # Pass 3: ML token-retention (optional final pass)
         if self._ml_compressor is not None:
+            pinned = (protected_sentences or set()) | failure_evidence(content)
+            protection = {"protected_sentences": pinned} if pinned else {}
             ml_output = self._ml_compressor.compress(output.compressed, source_hint, model, query_terms=query_terms, **protection)
             selected = ml_output.strategy == "ml_compressor" and ml_output.compressed_token_count < output.compressed_token_count
             ml_pass = {

@@ -41,28 +41,31 @@ class SearchCompressor:
         def flush() -> None:
             if not group or path is None:
                 return
+            if len(group) == 1:
+                result.append(group[0][0])
+                group.clear()
+                return
             original = "\n".join(row[0] for row in group)
             candidates = [original]
-            if len(group) >= 2:
+            candidates.append("\n".join([
+                path, *[f"  {number}: {body}" for _, number, body in group],
+            ]))
+            # Leading display indentation adds tokens to every row without
+            # adding evidence. Keep both layouts and measure the actual
+            # model-token cost rather than assuming the compact one wins.
+            candidates.append("\n".join([
+                path, *[f"{number}: {body}" for _, number, body in group],
+            ]))
+            prefix = self._common_prefix(body for _, _, body in group)
+            if prefix:
                 candidates.append("\n".join([
-                    path, *[f"  {number}: {body}" for _, number, body in group],
+                    path, f"  # common: {prefix}…",
+                    *[f"  {number}: …{body[len(prefix):]}" for _, number, body in group],
                 ]))
-                # Leading display indentation adds tokens to every row without
-                # adding evidence. Keep both layouts and measure the actual
-                # model-token cost rather than assuming the compact one wins.
                 candidates.append("\n".join([
-                    path, *[f"{number}: {body}" for _, number, body in group],
+                    path, f"# common: {prefix}…",
+                    *[f"{number}: …{body[len(prefix):]}" for _, number, body in group],
                 ]))
-                prefix = self._common_prefix(body for _, _, body in group)
-                if prefix:
-                    candidates.append("\n".join([
-                        path, f"  # common: {prefix}…",
-                        *[f"  {number}: …{body[len(prefix):]}" for _, number, body in group],
-                    ]))
-                    candidates.append("\n".join([
-                        path, f"# common: {prefix}…",
-                        *[f"{number}: …{body[len(prefix):]}" for _, number, body in group],
-                    ]))
             result.append(min(candidates, key=lambda candidate: count_tokens(candidate, model)))
             group.clear()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import sys
@@ -19,7 +20,7 @@ from uuid import uuid4
 from ..analysis.cache_audit import VOLATILE_PATTERN
 from ..analysis.calibration import CompressionCalibration
 from ..analysis.cross_turn_dedup import DedupBlock, dedup_blocks
-from ..analysis.query_relevance import latest_query_terms
+from ..analysis.query_relevance import latest_query_terms, occurring_query_terms
 from ..analysis.read_lifecycle import ReadLifecycleConfig, ReadLifecycleResult, classify_reads
 from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
@@ -118,9 +119,9 @@ def _restore_read_results(
 class ContentHashCache:
     """LRU cache keyed by content hash → compressed result.
 
-    Used by CompressPhase to avoid re-compressing identical content within
-    one pipeline invocation. Cross-request reuse belongs to the proxy cache,
-    whose key also includes protocol, model, mode, and policy.
+    Used by CompressPhase to avoid re-compressing identical content. Callers
+    sharing a cache across requests must supply a namespace that identifies
+    every setting affecting the output.
 
     Default size is 2048 entries for better hit rates in proxy mode
     where the same tool outputs repeat frequently.
@@ -210,6 +211,12 @@ class ContentHashCache:
             self._misses = 0
 
 
+# Types whose compressors never receive the query (see ContentRouter.compress).
+_QUERY_INDEPENDENT_TYPES = frozenset({"code", "markdown", "html", "csv", "yaml", "git_diff"})
+# An object inside an array, allowing for escaped newlines in nested JSON strings.
+_RECORD_ARRAY = re.compile(r"[\[,](?:\s|\\+[nrt])*\{")
+
+
 class CompressPhase:
     """Phase that applies content compression.
 
@@ -238,6 +245,7 @@ class CompressPhase:
         calibration_output_path: str | None = None,
         text_keep_ratio: float = 0.5,
         text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
+        cache_namespace: str | None = None,
     ) -> None:
         self._router = ContentRouter(
             text_keep_ratio=text_keep_ratio,
@@ -253,10 +261,10 @@ class CompressPhase:
             llm_api_key=llm_api_key,
             llm_timeout=llm_timeout,
         )
-        self._cache = cache or ContentHashCache()
+        self._cache = cache if cache is not None else ContentHashCache()
         # A caller may share a cache between differently configured phases.
-        # Only this phase's own results are reusable; models are isolated below.
-        self._cache_namespace = uuid4().hex
+        # Without an explicit namespace, only this phase's results are reusable.
+        self._cache_namespace = cache_namespace or uuid4().hex
 
         # Compression calibration — optional, records outcomes for adaptive compression.
         self._calibration: CompressionCalibration | None = None
@@ -270,6 +278,23 @@ class CompressPhase:
         self._detector = ContentDetector()
         self._max_workers = max_workers
         self._model_enabled = ml_compress_enabled or llm_summarize_enabled
+
+    def _result_namespace(
+        self, content: str, query_terms: set[str], model: str, protected_sentences: set[str] | None,
+    ) -> str:
+        """Identify everything besides the content that can affect its result.
+
+        Only query terms occurring in the content can match it, so a new
+        question need not invalidate unrelated messages. JSON relevance is
+        scored against the complete query, and JSON text can escape a matching
+        term, so content that may hold records depends on every term.
+        """
+        terms = query_terms
+        if terms and not _RECORD_ARRAY.search(content):
+            terms = occurring_query_terms(content, terms)
+        return json.dumps([
+            self._cache_namespace, model, bool(query_terms), sorted(terms), sorted(protected_sentences or ()),
+        ])
 
     def _compress_single(
         self,
@@ -322,11 +347,13 @@ class CompressPhase:
             return msg if replacements is None else {**msg, "content": replacements}
         if isinstance(content, str) and content.strip():
             # Check compression cache (before lossless, on raw content).
-            # Skipped under query-aware compression — see ContentRouter.compress.
-            if not query_terms and not protected_sentences:
-                cached = self._cache.get(content, namespace=f"{self._cache_namespace}:{model}")
-                if cached is not None:
-                    return {**msg, "content": cached}
+            namespace = self._result_namespace(content, query_terms, model, protected_sentences)
+            any_query = json.dumps([self._cache_namespace, model, "any-query"])
+            cached = self._cache.get(content, namespace=namespace)
+            if cached is None and query_terms and not protected_sentences:
+                cached = self._cache.get(content, namespace=any_query)
+            if cached is not None:
+                return msg if cached == content else {**msg, "content": cached}
 
             original_content = content
 
@@ -374,10 +401,12 @@ class CompressPhase:
                     content = original_content
                     compressor_output = None
 
-            # Cache the result keyed by the original raw content
-            if content != original_content and not query_terms and not protected_sentences:
-                self._cache.put(original_content, content, namespace=f"{self._cache_namespace}:{model}")
-
+            # Unchanged results are cached too: rejecting content costs as much
+            # work as compressing it.
+            if (query_terms and not protected_sentences and compressor_output is not None
+                    and compressor_output.content_type in _QUERY_INDEPENDENT_TYPES):
+                namespace = any_query
+            self._cache.put(original_content, content, namespace=namespace)
 
             # Record calibration outcome if enabled
             if self._calibration is not None and compressor_output:
@@ -505,6 +534,7 @@ class TransformPipeline:
         text_selection_strategy: Literal["tfidf", "mmr", "adaptive"] = "tfidf",
         *,
         shared_prefix_cache: StablePrefixCache | None = None,
+        content_cache: ContentHashCache | None = None,
     ) -> None:
         self.compress_enabled = compress_enabled
         self.cache_align_enabled = cache_align_enabled
@@ -522,7 +552,16 @@ class TransformPipeline:
         self._stable_prefix_cache = shared_prefix_cache
         if stable_prefix_cache_enabled and self._stable_prefix_cache is None:
             self._stable_prefix_cache = StablePrefixCache(maxsize=stable_prefix_cache_maxsize)
+        # Local compression is a pure function of these settings. Model calls can
+        # fail or vary, and calibration must observe each run, so neither is shared.
+        shareable = content_cache is not None and not (
+            ml_compress_enabled or llm_summarize_enabled or calibration_enabled
+        )
         self.compressor = CompressPhase(
+            cache=content_cache if shareable else None,
+            cache_namespace=(
+                f"local:{text_keep_ratio!r}:{text_selection_strategy}" if shareable else None
+            ),
             text_keep_ratio=text_keep_ratio,
             text_selection_strategy=text_selection_strategy,
             ml_compress_enabled=ml_compress_enabled,

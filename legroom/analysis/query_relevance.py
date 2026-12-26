@@ -155,6 +155,20 @@ def _has_normalized_query_evidence(content: str, terms: set[str]) -> bool:
     return False
 
 
+def occurring_query_terms(content: str, query_terms: set[str]) -> set[str]:
+    """Return every normalized term that could match ``content``.
+
+    May include terms that do not match, but never omits one that does.
+    """
+    normalized = unicodedata.normalize("NFC", content).casefold()
+    terms = {term for term in _normalized_query_terms(query_terms) if term in normalized}
+    if normalized.isascii():
+        # Without native-script text, a match is always a whole word.
+        terms = {term for term in terms
+                 if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", normalized)}
+    return terms
+
+
 def query_relevance(content: str, query_terms: set[str]) -> float:
     """Score how relevant ``content`` is to a set of query terms, in [0, 1].
 

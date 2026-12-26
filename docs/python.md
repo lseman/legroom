@@ -269,6 +269,12 @@ when protected content alone exceeds the target. `metadata["budget_stop_reason"]
 is `budget_met`, `all_messages_policy_protected`, `iteration_limit`, or
 `retrieval_publication_failed` if a selected retrieval-backed candidate is discarded.
 
+`compress()` reuses per-message results across calls, so resending a growing
+conversation mainly processes new content. This process-wide cache is limited to
+4,096 entries and 32 MiB, and holds compressed text in memory. Results depend on
+the model, text-selection settings, and any question terms that can affect the
+message. Runs using ML, LLM summarization, or calibration do not share results.
+
 The content router's LRU cache preserves complete compressor results, including
 content type and validation metadata. Entries are isolated by content, model,
 and source hint; query-aware requests continue to bypass it. Direct router users

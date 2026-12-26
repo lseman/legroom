@@ -40,7 +40,7 @@ messages = [
 ]
 
 result = compress(messages, model="gpt-4o", config=CompressConfig(protect_recent=2))
-print(result.tokens_before, result.tokens_after)  # 530 280
+print(result.tokens_before, result.tokens_after)  # 530 43
 print(result.messages[0]["content"].splitlines()[-1])  # ERROR database timeout
 ```
 

@@ -12,9 +12,11 @@ class ContentDetector:
     """Detects content type: json, code, log, search, markdown, html, csv, yaml, git_diff, mixed."""
 
     LOG_PATTERN = re.compile(
-        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
-        r"(\.\d+)?(Z|[+-]\d{2}:?\d{2})?"
-        r"\s+(DEBUG|INFO|WARN|ERROR|FATAL|CRITICAL|TRACE|NOTICE|WARNING)",
+        r"^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+        r"([.,]\d+)?(Z|[+-]\d{2}:?\d{2})?\]?"
+        # Python logging commonly writes "time - logger - LEVEL - message".
+        r"\s+(?:-\s+)?(?:[\w.\-]+\s+-\s+)?\[?"
+        r"(DEBUG|INFO|WARN|ERROR|FATAL|CRITICAL|TRACE|NOTICE|WARNING)",
         re.MULTILINE,
     )
     SEARCH_PATTERN = re.compile(r"^(?:\S+?|[^\n]*[/\\][^\n]*?|[^\n]*\.\w+?):\d+:", re.MULTILINE)
