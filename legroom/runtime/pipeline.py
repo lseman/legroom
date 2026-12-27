@@ -20,7 +20,11 @@ from uuid import uuid4
 from ..analysis.cache_audit import VOLATILE_PATTERN
 from ..analysis.calibration import CompressionCalibration
 from ..analysis.cross_turn_dedup import DedupBlock, dedup_blocks
-from ..analysis.query_relevance import latest_query_terms, occurring_query_terms
+from ..analysis.query_relevance import (
+    extract_query_terms,
+    latest_query_terms,
+    occurring_query_terms,
+)
 from ..analysis.read_lifecycle import ReadLifecycleConfig, ReadLifecycleResult, classify_reads
 from ..analysis.tokenizer import count_tokens_messages
 from ..ccr.compression_store import CompressionStore
@@ -433,7 +437,15 @@ class CompressPhase:
         Avoiding inference on protected messages is both cheaper and stronger
         than transforming them and restoring their contents afterwards.
         """
-        query_terms = latest_query_terms(messages) if config.query_aware else set()
+        if config.message_queries is not None and len(config.message_queries) != len(messages):
+            raise ValueError("message_queries must have one entry per message")
+        if not config.query_aware:
+            query_terms: list[set[str]] = [set()] * len(messages)
+        elif config.message_queries is not None:
+            extracted = {query: extract_query_terms(query) for query in set(config.message_queries)}
+            query_terms = [extracted[query] for query in config.message_queries]
+        else:
+            query_terms = [latest_query_terms(messages)] * len(messages)
         if protected_indices is None:
             protected_indices = set(RiskPolicy().assess_mappings(messages).protected_indices) if config.risk_policy_enabled else set()
         protected = set(protected_indices)
@@ -443,7 +455,7 @@ class CompressPhase:
         if (len(eligible) <= 1 or self._max_workers == 1
                 or (not self._model_enabled and len(eligible) < 8)):
             for index in eligible:
-                result[index] = self._compress_single(messages[index], query_terms, model)
+                result[index] = self._compress_single(messages[index], query_terms[index], model)
             return result
         # Amortize scheduling and future allocation for cheap local work.
         # Keep model requests independent so a slow call cannot stall a batch.
@@ -451,7 +463,7 @@ class CompressPhase:
 
         def process(indices: tuple[int, ...]) -> list[tuple[int, dict[str, Any]]]:
             return [
-                (index, self._compress_single(messages[index], query_terms, model))
+                (index, self._compress_single(messages[index], query_terms[index], model))
                 for index in indices
             ]
 

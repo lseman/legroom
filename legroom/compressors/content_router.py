@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from .code_compressor import CodeCompressor
 from .compressor_registry import CompressOutput
-from .content_detector import ContentDetector
+from .content_detector import ContentDetector, is_numbered_listing, looks_like_source
 from .csv_compressor import CSVCompressor
 from .git_diff_compressor import GitDiffCompressor
 from .html_compressor import HTMLCompressor
@@ -172,6 +172,10 @@ class ContentRouter:
         Cache check happens before content detection and JSON parsing to
         avoid wasted work on repeated identical content.
         """
+        # Later edits must match file contents exactly, whatever their format.
+        if is_numbered_listing(content):
+            return None
+
         # Check cache — skipped for query-aware compression, since a cached
         # result may have been produced (or would be reused) under a
         # different query's relevance bias. This check happens before
@@ -225,6 +229,8 @@ class ContentRouter:
             output = self._compress_yaml(content, source_hint, model)
         elif content_type == "git_diff":
             output = self._compress_git_diff(content, source_hint, model)
+        elif looks_like_source(content):
+            return None
         else:
             output = self._compress_text(content, source_hint, model, query_terms, protected_sentences)
 

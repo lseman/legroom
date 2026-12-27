@@ -9,6 +9,7 @@
 - **SequentialNumberNormalizer** — Standalone lossy display utility requiring `allow_lossy=True`; source line numbers, indices, and steps remain intact in the default pipeline
 - **ThinkingCompactor** — Removes leading `<think>...</think>` blocks from assistant messages while retaining tool evidence and inline examples
 - **Failure retention** — Plain-text selection pins lines reporting errors, failures, or exit codes, with their indented detail lines and stack frames. Failures that differ only in digits are pinned three times. Matching is lexical, so failures worded differently can still be omitted.
+- **Source retention** — Line-numbered file listings and text that looks like code or configuration pass through exactly. Detection is heuristic. The proxy also leaves results of `Read`, `read`, and `read_file` tools unchanged.
 - **Repeated lines** — Four or more identical adjacent lines in plain text become one line and a count, unless the current question matches them.
 - **Log grouping** — Recognizes ISO timestamps with a `T` or space, bracketed fields, and Python's `time - logger - LEVEL - message` layout. Messages differing only in `key=value` fields or standalone numbers are grouped. Long value lists are truncated; numeric ones also show their minimum and maximum.
 - **Query-aware log compression** — Keeps matching log rows intact so timestamps, entity IDs, and field associations survive while unrelated patterns are summarized.

@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..analysis.query_relevance import request_text
+from ..analysis.read_lifecycle import is_read_tool
 from ..analysis.tokenizer import count_tokens, count_tokens_messages
 from ..integration.provider_adapters import (
     AdaptedConversation,
@@ -29,6 +31,8 @@ class CompressionView:
     indices: tuple[int, ...] | None = None
     adapted: AdaptedConversation | None = None
     tool_blocks: tuple[tuple[int, int], ...] = ()
+    # The user request each message was produced for, when the view omits it.
+    queries: tuple[str, ...] | None = None
 
     def apply(self, body: dict[str, Any], compressed: list[dict[str, Any]], *, allow_system_prefix: bool = False) -> bool:
         if self.tool_blocks:
@@ -66,27 +70,44 @@ def compression_view(
     """Return a lossless view only for request shapes Legroom understands."""
     if path == "/v1/messages":
         # Only expose successful tool results. Thinking signatures, inputs,
-        # instructions and cache markers stay in the native document.
+        # instructions and cache markers stay in the native document. File
+        # reads stay exact too, because later edits must match their text.
         native = body.get("messages")
         if not isinstance(native, list) or not all(isinstance(item, dict) for item in native):
             return None
         locations = []
         tools = []
+        queries = []
+        reads: set[str] = set()
+        query = ""
         for index, message in enumerate(native):
+            blocks = message.get("content")
+            if message.get("role") == "assistant" and isinstance(blocks, list):
+                reads.update(
+                    block["id"] for block in blocks
+                    if isinstance(block, dict) and block.get("type") == "tool_use"
+                    and isinstance(block.get("id"), str) and is_read_tool(block.get("name"))
+                )
+            # Results answer the request that preceded them. Text beside a
+            # result arrives after it, so it applies from the next message on.
+            preceding = query
+            if message.get("role") == "user":
+                query = request_text(message) or query
             if mode == "cache" and index != len(native) - 1:
                 continue
-            blocks = message.get("content")
             if message.get("role") != "user" or not isinstance(blocks, list):
                 continue
             for pos, block in enumerate(blocks):
                 if (isinstance(block, dict) and block.get("type") == "tool_result"
                         and not block.get("is_error") and isinstance(block.get("tool_use_id"), str)
+                        and block["tool_use_id"] not in reads
                         and isinstance(block.get("content"), (str, list))):
                     locations.append((index, pos))
                     tools.append({"role": "tool", "tool_call_id": block["tool_use_id"],
                                   "content": block["content"]})
+                    queries.append(preceding)
         return CompressionView("anthropic", str(body.get("model", "claude")), tools,
-                               "messages", tool_blocks=tuple(locations))
+                               "messages", tool_blocks=tuple(locations), queries=tuple(queries))
     adapter = adapter_for_path(path)
     if adapter is None:
         return None

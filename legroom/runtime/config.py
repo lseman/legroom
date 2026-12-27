@@ -43,6 +43,10 @@ class CompressConfig:
     # Bias JSON arrays toward the latest user message and preserve matching
     # plain-text sentences before filling the remaining compression budget.
     query_aware: bool = True
+    # The question that applies to each message, one entry per message. Replaces
+    # the latest user message as the query, so a new question does not change how
+    # earlier messages were compressed. None uses the latest user message.
+    message_queries: tuple[str, ...] | None = None
     # Fraction of plain-text sentences retained, before query-evidence protection.
     text_keep_ratio: float = 0.5
     # Adaptive can retain fewer predictable numbered records than the nominal ratio.

@@ -67,7 +67,17 @@ class OpenAIChatAdapter:
             return None
         indices = tuple(range(len(native)))
         if cache_mode and indices:
-            indices = indices[-1:]
+            last = indices[-1]
+            indices = (last,)
+            # The immutable call names the tool, so file reads can stay exact.
+            if native[last].get("role") == "tool":
+                call_id = native[last].get("tool_call_id")
+                match = next((index for index in range(last - 1, -1, -1)
+                              if isinstance(native[index].get("tool_calls"), list)
+                              and any(isinstance(call, dict) and call.get("id") == call_id
+                                      for call in native[index]["tool_calls"])), None)
+                if match is not None:
+                    indices = (match, last)
         selected = [native[index] for index in indices]
         return AdaptedConversation(
             "openai_chat", Conversation.from_mappings(selected), "messages", indices

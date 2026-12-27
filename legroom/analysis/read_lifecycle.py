@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 # Tool names that produce Read outputs
 _READ_TOOL_NAMES = frozenset({"Read", "read", "read_file"})
 
+
+def is_read_tool(name: Any) -> bool:
+    """Whether a tool returns file contents that later edits must match exactly."""
+    return isinstance(name, str) and name in _READ_TOOL_NAMES
+
+
 # Tool names that mutate files (make previous Reads stale)
 _MUTATING_TOOL_NAMES = frozenset(
     {

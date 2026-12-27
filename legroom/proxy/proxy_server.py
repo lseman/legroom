@@ -51,6 +51,7 @@ from .observability import ProxyMetrics
 from .protocols import ProxyMode, compression_view, estimate_request_tokens, normalize_mode
 from .proxy_state import ProxyState
 from .savings import SavingsLedger
+from .sent_history import SentHistory
 
 _CCR_RETRIEVE_MAX_HOPS = 4
 
@@ -217,6 +218,7 @@ class LegroomProxy:
         self._compression_cache = CompressionResultCache(
             maxsize=compression_cache_size, ttl_seconds=compression_cache_ttl
         )
+        self._sent_history = SentHistory()
         self._metrics = ProxyMetrics()
         self.backend = backend
         self._provider_cache = ProviderCachePolicy(
@@ -452,6 +454,10 @@ class LegroomProxy:
             if self._savings and view and body and self.compress_context and not self.shadow_mode:
                 before = await asyncio.to_thread(estimate_request_tokens, body, view)
 
+            # Earlier items need restoring even when this turn has nothing to compress.
+            if self.mode == "cache" and self.compress_context and not self.shadow_mode and view and body:
+                body_mutated = self._sent_history.replay(view, body)
+
             if self.compress_context and view is not None and view.messages:
                 assert body is not None
                 selected_budget = None
@@ -459,7 +465,7 @@ class LegroomProxy:
                     frozen_cost = max(0, estimate_request_tokens(body, view) - count_tokens_messages(view.messages, view.model))
                     selected_budget = max(1, self.target_budget - frozen_cost)
                 policy = json.dumps({
-                    "version": 5, "ccr": path == "/v1/chat/completions",
+                    "version": 6, "queries": view.queries, "ccr": path == "/v1/chat/completions",
                     "sequential_normalization": False, "whitespace_normalization": False,
                     "cache_align_enabled": False,
                     "backend": self.backend,
@@ -508,6 +514,7 @@ class LegroomProxy:
                         ccr_enabled=path == "/v1/chat/completions",
                         read_lifecycle_enabled=path == "/v1/chat/completions",
                         disabled_phases=self._calibration.disabled_phases,
+                        message_queries=view.queries,
                         backend=self.backend,
                         # UUIDs, timestamps, and hashes can be answer evidence.
                         # Backend choice does not authorize replacing their values.
@@ -622,7 +629,12 @@ class LegroomProxy:
                     self._metrics.record_shadow(cached.tokens_before, cached.tokens_after)
                     transforms = [*transforms, "shadow_mode"]
                 else:
-                    body_mutated = view.apply(body, cached.messages, allow_system_prefix=bool(cached.ccr_hashes))
+                    # Retrieval markers can expire, so they must not be resent later.
+                    if self.mode == "cache" and not cached.ccr_hashes:
+                        self._sent_history.record(view, cached.messages)
+                    body_mutated = view.apply(
+                        body, cached.messages, allow_system_prefix=bool(cached.ccr_hashes)
+                    ) or body_mutated
                 self._state.record_request(
                     request_id=request_id,
                     model=view.model,

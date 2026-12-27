@@ -147,7 +147,7 @@ async with httpx.AsyncClient(base_url="http://127.0.0.1:8888/v1") as client:
 | `--budget-policy` | `forward` | Forward infeasible input, or `reject` it locally with HTTP 413 |
 | `--compression-concurrency` | `8` | Maximum outstanding compression workers, including timed-out work |
 | `--compression-timeout` | `60` | Queue plus execution deadline in seconds |
-| `--mode` | `token` | `token` compresses full history; `cache` freezes prior items and compresses only the live item |
+| `--mode` | `token` | `token` compresses full history; `cache` compresses only the live item and resends earlier items as they were first sent |
 | `--backend` | `openai` | Target inference backend: `openai` or `llama_cpp` (see below) |
 | `--provider-cache` | `off` | Provider prompt-cache policy: `off`, `implicit`, or `explicit` |
 | `--prompt-cache-key` | derived | Stable explicit-cache key; caller-supplied request fields take precedence |
@@ -160,8 +160,15 @@ async with httpx.AsyncClient(base_url="http://127.0.0.1:8888/v1") as client:
 The proxy compresses `POST /v1/chat/completions`, message-shaped
 `POST /v1/responses` requests, and successful user-side tool results in
 `POST /v1/messages`. For Anthropic, ordinary user text, tool errors, signed
-thinking blocks, and system instructions stay intact. Other paths, methods, and bodies are forwarded
+thinking blocks, system instructions, and file reads stay intact. Other paths, methods, and bodies are forwarded
 byte-for-byte, including binary and non-JSON payloads.
+
+Each Anthropic tool result is compressed for the user request that preceded it,
+so a new question does not rewrite earlier results.
+
+Cache mode remembers what it sent in memory. After a proxy restart, or once old
+entries are evicted, earlier items revert to their original text, which causes
+one provider cache miss from that point.
 
 For cache-sensitive production traffic, start in shadow mode and preserve the
 stable prefix while measuring actual provider cache reads:

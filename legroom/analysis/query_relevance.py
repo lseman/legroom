@@ -247,6 +247,20 @@ def query_evidence_indices(
     return {index for indices in selected for index in indices}
 
 
+_INJECTED_CONTEXT = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def request_text(message: dict[str, Any]) -> str:
+    """Return a user message's own words, without context injected by the client."""
+    content = message.get("content")
+    if isinstance(content, list):
+        content = " ".join(
+            block["text"] for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+    return _INJECTED_CONTEXT.sub("", content).strip() if isinstance(content, str) else ""
+
+
 def latest_query_terms(messages: list[dict[str, Any]]) -> set[str]:
     """Extract query terms from the most recent user message, if any.
 

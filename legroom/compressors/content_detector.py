@@ -5,7 +5,44 @@ from __future__ import annotations
 import ast
 import json
 import re
+from itertools import pairwise
 from typing import ClassVar
+
+_NUMBERED_LINE = re.compile(r"\s*(\d+)(?:\t|\u2192)")
+# Whole-line shapes that are syntax rather than prose or command output.
+_SOURCE_LINE = re.compile(
+    r"""^(?:
+        .*[{}\[;]                                       # block or statement ending
+      | [\])]+[,;]?                                    # closing brackets alone
+      | .*["'\])],                                     # element of a multi-line literal
+      | \t.*                                          # recipe or tab-indented body
+      | \[{1,2}[\w.\-"' :/]+\]{1,2}                     # INI or TOML section
+      | \s*(?:export\s+)?[\w.\-"']+\s*[:?+]?=(?!=)(?!.*\s\w+=\S).*  # one assignment
+      | \s*(?://|/\*|\*/|\#|--\s).*                    # comment
+      | \s*(?:end|fi|done|else|esac|begin)\s*         # block keyword
+      | .*\b(?:then|do)                               # shell block opening
+    )\s*$""",
+    re.VERBOSE,
+)
+
+
+def is_numbered_listing(content: str) -> bool:
+    """Detect file listings such as ``cat -n`` or a coding agent's Read output."""
+    lines = [line for line in content.split("\n") if line.strip()]
+    numbers = [int(match.group(1)) for line in lines if (match := _NUMBERED_LINE.match(line))]
+    if len(numbers) < 3 or len(numbers) < 0.8 * len(lines):
+        return False
+    ascending = sum(old < new for old, new in pairwise(numbers))
+    consecutive = sum(old + 1 == new for old, new in pairwise(numbers))
+    return ascending == len(numbers) - 1 and consecutive >= 0.5 * ascending
+
+
+def looks_like_source(content: str) -> bool:
+    """Detect code or configuration, where dropping any line changes the meaning."""
+    if content.startswith("#!"):
+        return True
+    lines = [line for line in content.split("\n") if line.strip()]
+    return len(lines) >= 3 and sum(bool(_SOURCE_LINE.match(line)) for line in lines) >= 0.4 * len(lines)
 
 
 class ContentDetector:
