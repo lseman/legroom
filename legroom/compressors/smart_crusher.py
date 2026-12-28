@@ -246,12 +246,7 @@ def expand_records(
             raise ValueError("unsupported record encoding version")
         if "_compressed_summary" in item:
             raise ValueError("version 2 records do not use prose summaries")
-        if "_values" in item or "_keys" in item:
-            if not isinstance(item.get("_values"), list) or not isinstance(item.get("_keys"), list):
-                raise ValueError("invalid record matrix shape")
-            count, width = item.get("_count", 0), len(item["_keys"])
-        else:
-            count, width = item.get("_count", 0), 0
+        count = item.get("_count", 0)
         if type(count) is not int or count < 1 or len(restored) + count > max_records:
             raise ValueError("expanded records exceed record limit")
         fixed = {key: value for key, value in item.items() if key not in metadata}
@@ -260,7 +255,7 @@ def expand_records(
         if "_values" in item or "_keys" in item:
             keys, values = item.get("_keys"), item.get("_values")
             if (not isinstance(keys, list) or not isinstance(values, list)
-                    or len(keys) != width or len(values) != count
+                    or len(values) != count
                     or not all(isinstance(key, str) for key in keys)):
                 raise ValueError("invalid record matrix shape")
             if len(set(keys)) != len(keys) or set(keys).intersection(fixed) or set(keys).intersection(metadata):
@@ -270,7 +265,5 @@ def expand_records(
                     raise ValueError("invalid record matrix row width")
                 append_records([{**fixed, **dict(zip(keys, row, strict=True))}])
         else:
-            if width != 0 or type(item.get("_count")) is not int or item["_count"] != count:
-                raise ValueError("invalid repeated record count")
             append_records([fixed], repeat=count)
     return json.dumps(restored, ensure_ascii=False, separators=(",", ":"))
