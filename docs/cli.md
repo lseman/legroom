@@ -26,7 +26,7 @@ before submitting the result to a context-limited model. The target is a
 conversation token estimate, excluding provider-specific tool/schema overhead.
 
 Conversation JSON passed to `compress`, or selected with `expand --message-index`,
-rejects duplicate object fields, nonstandard numeric constants, and floating-point
+rejects duplicate object fields, nonstandard numeric constants, unpaired Unicode surrogates, and floating-point
 overflow. These input checks leave JSON-looking message strings intact. Input and file-output
 I/O failures produce normal CLI errors; failed artifact replacement preserves
 the existing destination.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 
@@ -43,3 +44,23 @@ def parse_tool_arguments(raw: Any) -> Any:
         return json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (ValueError, TypeError, RecursionError):
         return None
+
+
+_SURROGATE_CODEPOINT = re.compile(r"[\ud800-\udfff]")
+
+
+def load_conversation_json(raw: str) -> Any:
+    """Decode strict JSON and reject unpaired surrogates before UTF-8 processing."""
+    document = strict_loads(raw)
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if _SURROGATE_CODEPOINT.search(value):
+                raise json.JSONDecodeError("unpaired Unicode surrogate", "", 0)
+        elif isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return document

@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import os
-import re
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -24,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from .._json import InvalidJSONValue, strict_loads
+from .._json import InvalidJSONValue, load_conversation_json
 from .._version import __version__
 from ..analysis.budget import BudgetCompressor, BudgetResult
 from ..analysis.tokenizer import count_tokens_messages
@@ -87,25 +86,10 @@ class _UpstreamStreamingResponse(StreamingResponse):
             await self.aclose()
 
 
-_SURROGATE_CODEPOINT = re.compile(r"[\ud800-\udfff]")
-
-
 def _parse_request_json(raw: bytes) -> Any:
     """Reject ambiguous objects and non-JSON numbers before choosing evidence."""
     try:
-        document = strict_loads(raw.decode("utf-8-sig"))
-        pending = [document]
-        while pending:
-            value = pending.pop()
-            if isinstance(value, str):
-                if _SURROGATE_CODEPOINT.search(value):
-                    raise json.JSONDecodeError("unpaired Unicode surrogate", "", 0)
-            elif isinstance(value, dict):
-                pending.extend(value)
-                pending.extend(value.values())
-            elif isinstance(value, list):
-                pending.extend(value)
-        return document
+        return load_conversation_json(raw.decode("utf-8-sig"))
     except json.JSONDecodeError:
         raise
     except InvalidJSONValue as exc:

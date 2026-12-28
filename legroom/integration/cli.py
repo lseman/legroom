@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .._json import strict_loads
+from .._json import load_conversation_json
 from ..analysis.cache_audit import audit_cache
 from ..proxy.savings import SavingsLedger, default_database
 from .provider_cache import Backend, CacheMode, CachePricing
@@ -22,7 +22,7 @@ from .provider_cache import Backend, CacheMode, CachePricing
 
 def _read_conversation(filename: str) -> list[dict[str, Any]]:
     raw = sys.stdin.read() if filename == "-" else Path(filename).read_text(encoding="utf-8")
-    messages = strict_loads(raw)
+    messages = load_conversation_json(raw)
     if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
         raise ValueError("Input must be a JSON array of message objects")
     return messages
@@ -170,7 +170,7 @@ def expand_stdin(
         else:
             content = Path(input_file).read_bytes().decode("utf-8")
         if message_index is not None:
-            document = strict_loads(content)
+            document = load_conversation_json(content)
             messages = document.get("messages") if isinstance(document, dict) else document
             if not isinstance(messages, list) or not 0 <= message_index < len(messages):
                 raise ValueError("message index must select an existing message")
