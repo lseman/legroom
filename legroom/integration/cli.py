@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,21 @@ def _read_conversation(filename: str) -> list[dict[str, Any]]:
     if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
         raise ValueError("Input must be a JSON array of message objects")
     return messages
+
+
+def _write_stdout(data: str | bytes) -> None:
+    try:
+        if isinstance(data, bytes) and hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(data)
+        else:
+            sys.stdout.write(data.decode("utf-8") if isinstance(data, bytes) else data)
+        sys.stdout.flush()
+    except OSError as exc:
+        # Prevent a second flush at interpreter shutdown from changing the exit code.
+        with suppress(OSError):
+            sys.stdout.close()
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _atomic_write_output(filename: str, data: bytes) -> None:
@@ -117,7 +133,7 @@ def compress_stdin(
     output_text = json.dumps(output, indent=2) + "\n"
     try:
         if output_file == "-":
-            sys.stdout.write(output_text)
+            _write_stdout(output_text)
         else:
             _atomic_write_output(output_file, output_text.encode("utf-8"))
     except (OSError, UnicodeError) as exc:
@@ -200,11 +216,7 @@ def expand_stdin(
             raise ValueError("output exceeds max_output_chars")
         encoded = content.encode("utf-8")
         if output_file == "-":
-            output_buffer = getattr(sys.stdout, "buffer", None)
-            if output_buffer is not None:
-                output_buffer.write(encoded)
-            else:
-                sys.stdout.write(content)
+            _write_stdout(encoded)
         else:
             _atomic_write_output(output_file, encoded)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -446,14 +458,14 @@ def main() -> None:
         except (OSError, sqlite3.Error) as exc:
             parser.error(f"Cannot read savings database: {exc}")
         if args.json:
-            print(json.dumps(report, indent=2))
+            _write_stdout(json.dumps(report, indent=2) + "\n")
         else:
             for row in [*report["daily_utc"], report["totals"]]:
                 cost = row["estimated_usd"]
                 amount = "unpriced" if cost is None else f"${cost:.6f} estimated"
-                print(f"{row.get('day', 'Total')}  {row['requests']} requests  "
+                _write_stdout(f"{row.get('day', 'Total')}  {row['requests']} requests  "
                       f"{row['tokens_saved']:,} tokens saved  {amount} "
-                      f"({row['priced_requests']} priced)")
+                      f"({row['priced_requests']} priced)\n")
         return
 
     if args.command == "audit-cache":
@@ -463,7 +475,7 @@ def main() -> None:
             audit = audit_cache(current, previous=previous)
         except (OSError, UnicodeError, ValueError, RecursionError):
             parser.error("audit-cache requires readable JSON arrays of message objects")
-        print(json.dumps(asdict(audit), indent=2))
+        _write_stdout(json.dumps(asdict(audit), indent=2) + "\n")
         return
 
     # argparse destinations match each handler's keyword arguments.
