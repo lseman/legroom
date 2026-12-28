@@ -177,13 +177,13 @@ def expand_stdin(
             message = messages[message_index]
             if not isinstance(message, dict):
                 raise ValueError("selected message must be an object")
+            field = "output" if message.get("type") == "function_call_output" else "content"
             if block_index is None:
-                field = "output" if message.get("type") == "function_call_output" else "content"
                 if not isinstance(message.get(field), str):
                     raise ValueError("selected message must have string content/output; select a text block with --block-index")
                 content = message[field]
             else:
-                blocks = message.get("content")
+                blocks = message.get(field)
                 if not isinstance(blocks, list) or not 0 <= block_index < len(blocks):
                     raise ValueError("block index must select an existing content block")
                 block = blocks[block_index]

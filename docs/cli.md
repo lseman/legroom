@@ -76,7 +76,7 @@ legroom expand packed.json -o restored.patch
 # Select a zero-based message from saved `legroom compress` output.
 legroom expand compressed.json --message-index 2 -o restored.patch
 
-# Select a native text block inside that message
+# Select a text block in content or in a function_call_output output array
 legroom expand compressed.json --message-index 2 --block-index 0 -o restored.patch
 ```
 
