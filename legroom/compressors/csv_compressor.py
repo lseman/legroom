@@ -7,6 +7,7 @@ import io
 import json
 from typing import Any
 
+from .._json import load_tagged_object
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 from .markdown_compressor import MarkdownCompressor
@@ -33,11 +34,8 @@ def expand_table(
     """
     if max_rows < 1 or max_output_chars < 1:
         raise ValueError("table expansion limits must be positive")
-    try:
-        data = json.loads(content)
-    except (ValueError, TypeError):
-        return content
-    if not isinstance(data, dict) or "_legroom_table" not in data:
+    data = load_tagged_object(content, "_legroom_table")
+    if data is None:
         return content
     if type(data["_legroom_table"]) is not int or data["_legroom_table"] != 1:
         raise ValueError("unsupported table encoding")

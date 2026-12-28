@@ -64,3 +64,22 @@ def load_conversation_json(raw: str) -> Any:
         elif isinstance(value, list):
             pending.extend(value)
     return document
+
+
+def load_tagged_object(content: str, tag: str) -> dict[str, Any] | None:
+    """Validate packed objects without imposing JSON rules on plain input."""
+    try:
+        data = strict_loads(content)
+    except InvalidJSONValue:
+        # Only inspect the tag on this fallback path. Never decode from
+        # the ambiguous object, and preserve untagged input verbatim.
+        try:
+            candidate = json.loads(content)
+        except ValueError:
+            return None
+        if isinstance(candidate, dict) and tag in candidate:
+            raise
+        return None
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) and tag in data else None

@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 
+from .._json import load_tagged_object
 from ..analysis.tokenizer import count_tokens
 from .compressor_registry import CompressOutput
 
@@ -25,11 +26,8 @@ def expand_diff(content: str, *, max_output_chars: int = _MAX_OUTPUT_CHARS, max_
         raise ValueError("expansion limits must be positive")
     if not content.lstrip().startswith("{"):
         return content
-    try:
-        packed = json.loads(content)
-    except (ValueError, TypeError):
-        return content
-    if not isinstance(packed, dict) or "_legroom_diff" not in packed:
+    packed = load_tagged_object(content, "_legroom_diff")
+    if packed is None:
         return content
     if type(packed["_legroom_diff"]) is not int or packed["_legroom_diff"] != 1:
         raise ValueError("unsupported packed diff version")
