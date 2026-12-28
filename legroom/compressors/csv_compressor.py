@@ -50,17 +50,15 @@ def expand_table(
     ):
         raise ValueError("invalid fixed table columns")
     columns = data.get("columns", [index for index in range(len(header)) if str(index) not in fixed])
-    if not isinstance(columns, list) or any(type(index) is not int for index in columns):
-        raise ValueError("invalid varying table columns")
-    if len(set(columns)) != len(columns) or set(columns) & {int(key) for key in fixed} or set(columns) | {int(key) for key in fixed} != set(range(len(header))):
+    if (not isinstance(columns, list) or any(type(index) is not int for index in columns)
+            or len(columns) + len(fixed) != len(header) or set(columns).union(map(int, fixed)) != set(range(len(header)))):
         raise ValueError("table columns must cover the header exactly once")
     encoded = data.get("rows")
     if not isinstance(encoded, list):
         raise ValueError("table rows must be an array")
-    rows: list[list[str]] = []
-    # Count actual quoting overhead before materializing repeated rows.
-    size = len(_write_table(delimiter, header, []))
-    if size > max_output_chars:
+    lines = [_write_table(delimiter, header, [])]
+    remaining = max_output_chars - len(lines[0])
+    if remaining < 0:
         raise ValueError("expanded table exceeds character limit")
     for entry in encoded:
         count, values = 1, entry
@@ -70,16 +68,17 @@ def expand_table(
             count, values = entry["repeat"], entry["values"]
         if not isinstance(values, list) or len(values) != len(columns) or not all(isinstance(value, str) for value in values):
             raise ValueError("table row width or value type is invalid")
-        if len(rows) + count > max_rows:
+        if len(lines) - 1 + count > max_rows:
             raise ValueError("expanded table exceeds row limit")
         row = [fixed.get(str(index), "") for index in range(len(header))]
         for index, value in zip(columns, values, strict=True):
             row[index] = value
-        size += count * len(_write_table(delimiter, row, []))
-        if size > max_output_chars:
+        line = _write_table(delimiter, row, [])
+        remaining -= count * len(line)
+        if remaining < 0:
             raise ValueError("expanded table exceeds character limit")
-        rows.extend(list(row) for _ in range(count))
-    return _write_table(delimiter, header, rows)
+        lines.extend([line] * count)
+    return "".join(lines)
 
 
 def parse_table(content: str) -> tuple[str, list[str] | None, list[list[str]] | None]:
