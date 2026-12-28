@@ -40,7 +40,8 @@ class CacheAudit:
 
 
 def _texts(message: dict[str, Any]) -> Iterator[tuple[int | None, str]]:
-    content = message.get("content")
+    field = "output" if message.get("type") == "function_call_output" else "content"
+    content = message.get(field, message.get("content"))
     if isinstance(content, str):
         yield None, content
     elif isinstance(content, list):

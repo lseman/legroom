@@ -50,7 +50,8 @@ assert report.shared_prefix_messages == 0
 assert report.findings[0].kind == "hex_prefix"
 ```
 
-The audit scans content strings and text blocks for UUIDs, timestamps,
+The audit scans strings and text blocks in message `content` and native
+`function_call_output` results (the `output` field) for UUIDs, timestamps,
 hex identifiers, epoch-like numbers, and PID suffixes. It reports counts
 and the first character offset per category in each block. All indices start
 at zero. The report omits prompt text and matched values.
