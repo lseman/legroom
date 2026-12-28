@@ -8,6 +8,7 @@ from collections import Counter
 
 from .._json import load_tagged_object
 from ..analysis.tokenizer import count_tokens
+from ._expansion import validate_limits
 from .compressor_registry import CompressOutput
 
 _MAX_OUTPUT_CHARS = 16 * 1024 * 1024
@@ -22,8 +23,7 @@ def expand_diff(content: str, *, max_output_chars: int = _MAX_OUTPUT_CHARS, max_
     Plain patches pass through. Recognized malformed encodings raise ValueError.
     Bounds apply to decoded characters and dictionary/segment counts.
     """
-    if max_output_chars <= 0 or max_segments <= 0:
-        raise ValueError("expansion limits must be positive")
+    validate_limits(max_segments=max_segments, max_output_chars=max_output_chars)
     if not content.lstrip().startswith("{"):
         return content
     packed = load_tagged_object(content, "_legroom_diff")

@@ -10,6 +10,7 @@ from typing import Any
 
 from ..analysis.query_relevance import distinguishing_query_terms, query_relevance
 from ..analysis.tokenizer import count_tokens
+from ._expansion import validate_limits
 from .compressor_registry import CompressOutput
 
 
@@ -208,8 +209,7 @@ def expand_records(
     including legacy lossy summaries, passes through. Expansion is bounded by
     record count and canonical serialized characters before materialization.
     """
-    if max_records <= 0 or max_output_chars <= 0:
-        raise ValueError("record expansion limits must be positive")
+    validate_limits(max_records=max_records, max_output_chars=max_output_chars)
     try:
         data = json.loads(content)
     except ValueError:

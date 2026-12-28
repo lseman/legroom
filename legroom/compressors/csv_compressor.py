@@ -9,6 +9,7 @@ from typing import Any
 
 from .._json import load_tagged_object
 from ..analysis.tokenizer import count_tokens
+from ._expansion import validate_limits
 from .compressor_registry import CompressOutput
 from .markdown_compressor import MarkdownCompressor
 
@@ -32,8 +33,7 @@ def expand_table(
     row order, and multiplicity remain exact. Other content passes through.
     Expansion limits bound repeated-row and constant-column amplification.
     """
-    if max_rows < 1 or max_output_chars < 1:
-        raise ValueError("table expansion limits must be positive")
+    validate_limits(max_rows=max_rows, max_output_chars=max_output_chars)
     data = load_tagged_object(content, "_legroom_table")
     if data is None:
         return content

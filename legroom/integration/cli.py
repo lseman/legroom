@@ -16,6 +16,7 @@ from typing import Any
 
 from .._json import load_conversation_json
 from ..analysis.cache_audit import audit_cache
+from ..compressors._expansion import validate_limits
 from ..proxy.savings import SavingsLedger, default_database
 from .provider_cache import Backend, CacheMode, CachePricing
 
@@ -157,10 +158,8 @@ def expand_stdin(
             raise ValueError("block index requires a message index")
         if not isinstance(format, str) or format not in {"auto", "diff", "table", "records"}:
             raise ValueError("format must be auto, diff, table, or records")
-        for name, value in (("max_output_chars", max_output_chars), ("max_rows", max_rows),
-                            ("max_segments", max_segments), ("max_records", max_records)):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
+        validate_limits(max_output_chars=max_output_chars, max_rows=max_rows,
+                        max_segments=max_segments, max_records=max_records)
         for name, selector in (("message_index", message_index), ("block_index", block_index)):
             if selector is not None and (not isinstance(selector, int) or isinstance(selector, bool) or selector < 0):
                 raise ValueError(f"{name} must be a nonnegative integer")
