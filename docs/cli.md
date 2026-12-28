@@ -108,7 +108,7 @@ JSON-lines worker without routing provider traffic through the HTTP proxy:
 
 ```bash
 legroom-sdk
-# Equivalent: python -m legroom.sdk_worker
+# Equivalent: python -m legroom.integration.sdk_worker
 ```
 
 Each stdin line is a request and each stdout line is its correlated response:
@@ -117,9 +117,11 @@ Each stdin line is a request and each stdout line is its correlated response:
 {"id":"1","method":"compress","model":"gpt-4o","messages":[{"role":"user","content":"Hello"}],"config":{"protect_recent":2}}
 ```
 
-The response contains `id`, `ok`, compressed `messages`, and token/transform
-`stats`. Errors use the same `id` with `ok: false`; the worker remains alive for
-subsequent requests.
+For a successful `compress` request, read the compressed messages from
+`stats.metadata.messages` and the token counts from `stats.tokens_before` and
+`stats.tokens_after`. The response includes the request `id` and `ok: true`.
+If a request fails, check `error` and `ok: false`. The worker echoes the ID
+when it can parse the request and stays alive for subsequent requests.
 
 Automatic proxy CCR retrieval handles a single assistant completion containing
 only CCR tool calls with unique, nonempty call IDs. Invalid retrieval arguments
